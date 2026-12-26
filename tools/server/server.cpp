@@ -22,6 +22,11 @@
 #include <windows.h>
 #endif
 
+static bool drain_shutdown_enabled() {
+    const char * mode = std::getenv("LLAMA_PIPELINE_DRAIN_SHUTDOWN");
+    return mode && mode[0] == '1' && mode[1] == '\0';
+}
+
 static std::function<void(int)> shutdown_handler;
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
 
@@ -413,7 +418,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
             server_stream_session_manager_stop();
             ctx_http.stop();
             ctx_server.terminate();
-            llama_backend_free();
+            if (!drain_shutdown_enabled()) llama_backend_free();
         };
 
         // start the HTTP server before loading the model to be able to serve /health requests
@@ -494,10 +499,17 @@ int llama_server(common_params & params, int argc, char ** argv) {
 
         clean_up();
         if (ctx_http.thread.joinable()) {
+            LOG_INF("DRAIN_SHUTDOWN event=HTTP_JOIN_BEGIN mono_us=%lld\n", (long long) ggml_time_us());
             ctx_http.thread.join();
+            LOG_INF("DRAIN_SHUTDOWN event=HTTP_JOIN_END mono_us=%lld\n", (long long) ggml_time_us());
         }
         if (monitor_thread.joinable()) {
             monitor_thread.join();
+        }
+
+        if (drain_shutdown_enabled()) {
+            ctx_server.complete_drained_shutdown();
+            llama_backend_free();
         }
 
         auto * ll_ctx = ctx_server.get_llama_context();

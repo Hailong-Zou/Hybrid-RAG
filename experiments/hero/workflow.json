@@ -1,0 +1,19 @@
+{
+  "workflow": "planner_agentic",
+  "generation_model": "qwen3-4b",
+  "embedding_model": "qwen3-embedding-0.6b",
+  "rerank_model": "qwen3-reranker-0.6b",
+  "planner_model": "qwen3-planner-1.7b",
+  "max_tokens": 32,
+  "planner_max_tokens": 192,
+  "top_k": 20,
+  "top_n": 5,
+  "seed": 1234,
+  "temperature": 0.1,
+  "sufficiency_threshold": 0.9994848966598511,
+  "generation_prompt_format": "qwen3_chatml",
+  "sufficiency_metric": "selected_min",
+  "max_retrieval_retries": 3,
+  "reranking_parallel": true,
+  "sufficiency_calibration": "EXPERIMENT_R1_SELECTED_SCORE_DIAGNOSTIC_NOT_PRODUCTION"
+}

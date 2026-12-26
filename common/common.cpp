@@ -1583,6 +1583,35 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
+    // with layer-chunks, weights stream from flash per chunk; eager mmap prefetch at
+    // load would defeat the memory saving, so skip it when chunking is enabled
+    mparams.no_mmap_prefetch            = params.no_mmap_prefetch || params.layer_chunks > 0;
+    mparams.stream_weights = params.stream_weights;
+    mparams.stream_slots = 2;
+    if (params.stream_weights) {
+        if (const char * value = std::getenv("LLAMA_STREAM_SLOTS")) {
+            char * end = nullptr;
+            const long slots = std::strtol(value, &end, 10);
+            if (!*value || *end || slots < 2 || slots > 64) {
+                throw std::runtime_error("LLAMA_STREAM_SLOTS must be an integer in [2,64]");
+            }
+            mparams.stream_slots = (int32_t) slots;
+        }
+    }
+    mparams.stream_io = LLAMA_STREAM_IO_DIRECT;
+    // layers per ring slot: 1 keeps the original one-layer-per-slot behaviour
+    mparams.stream_chunk = 1;
+    if (params.stream_weights) {
+        if (const char * value = std::getenv("LLAMA_STREAM_CHUNK")) {
+            char * end = nullptr;
+            const long chunk = std::strtol(value, &end, 10);
+            if (!*value || *end || chunk < 1 || chunk > 256) {
+                throw std::runtime_error("LLAMA_STREAM_CHUNK must be an integer in [1,256]");
+            }
+            mparams.stream_chunk = (int32_t) chunk;
+        }
+    }
+    mparams.layer_chunks                 = params.layer_chunks;
 
     return mparams;
 }
@@ -1619,6 +1648,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
 
+    cparams.cluster_attn           = params.cluster_attn;
+    cparams.cluster_k              = params.cluster_k;
+    cparams.cluster_var_threshold   = params.cluster_var_threshold;
+    cparams.max_resident_clusters   = params.max_resident_clusters;
+    cparams.cluster_update_interval = params.cluster_update_interval;
+    cparams.cluster_topk_tokens     = params.cluster_topk_tokens;
+    cparams.cluster_max_prefetch    = params.cluster_max_prefetch;
+    cparams.cluster_score_select    = params.cluster_score_select;
+    cparams.layer_chunks            = params.layer_chunks;
+
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
 
@@ -1635,7 +1674,7 @@ struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const commo
     }
 
     tpp.prio       = params.priority;
-    tpp.poll       = params.poll;
+    tpp.poll       = 0; // no busywait polling
     tpp.strict_cpu = params.strict_cpu;
 
     return tpp;

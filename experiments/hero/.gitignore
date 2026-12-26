@@ -1,0 +1,14 @@
+/monotonic
+/runs/
+*.gguf
+__pycache__/
+*.log
+*.tar
+*.tgz
+*.csv
+*.tsv
+env.json
+request.json
+response.json
+models.ini
+*.ns

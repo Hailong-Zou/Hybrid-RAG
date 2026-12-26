@@ -1,12 +1,14 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-ext.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -17,6 +19,7 @@
 struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
+class llama_stream;
 
 // available models
 enum llm_type {
@@ -648,6 +651,7 @@ struct llama_model {
     llama_split_mode split_mode() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+    void visit_memory_regions(llama_memory_region_callback callback, void * userdata) const;
 
     // total number of parameters in the model
     uint64_t n_elements() const;
@@ -659,9 +663,46 @@ struct llama_model {
 
     ggml_backend_buffer_type_t select_buft(int il) const;
 
+    llama_stream * get_stream() const;
     bool has_tensor_overrides() const;
 
     const struct ggml_tensor * get_tensor(const char * name) const;
+
+    bool supports_mmap_weight_offload() const;
+
+    // Runtime residency for physically shared REPACK layer chunks.
+    bool supports_repack_chunk_residency() const;
+
+    // Opt-in HTP memory mode: one physical REPACK slot, no ahead prefetch.
+    bool repack_single_slot_mode() const;
+
+    // Full asynchronous REPACK residency path.
+    // HTP_REPACK always uses it; CPU_REPACK uses it when
+    // LLAMA_REPACK_ASYNC_CPU=1. The released parity slot may then be
+    // prepared by the background thread with Flash/GGUF read +
+    // backend set/repack while the opposite slot is computing.
+    bool repack_async_backend_set_enabled() const;
+
+    bool repack_prefetch_chunk_async(int32_t chunk_id) const;
+    bool repack_load_chunk(int32_t chunk_id) const;
+
+    // Layer-by-layer weight offloading via madvise:
+    // advice = MADV_DONTNEED (release physical pages), MADV_WILLNEED (preload), MADV_SEQUENTIAL
+    void madvise_all_weights(int advice) const;
+    void madvise_layer_weights(int il_start, int il_end, int advice) const;
+    // Skip-aware variant: layers flagged true in layer_skip are never touched, so a
+    // skip-graph (ConfLayers draft) working set only pins the layers it actually computes.
+    void madvise_layer_weights(int il_start, int il_end, int advice, const std::vector<bool> & layer_skip) const;
+
+    // Aggregated process-lifetime observability. Indexes are WILLNEED,
+    // PAGEOUT, COLD, and other advice respectively.
+    mutable std::atomic<uint64_t> madvise_calls[4] {};
+    mutable std::atomic<uint64_t> madvise_bytes[4] {};
+    mutable std::atomic<uint64_t> madvise_failures[4] {};
+    mutable std::atomic<int>      madvise_last_errno[4] {};
+    mutable std::atomic<uint64_t> madvise_skipped_empty {0};
+    mutable std::atomic<uint64_t> madvise_skipped_non_host {0};
+    mutable std::atomic<uint64_t> madvise_skipped_non_mmap {0};
 
     float get_rope_freq_base (const llama_cparams & cparams, int il) const;
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;
@@ -695,6 +736,7 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
 // model must inherit from this
 struct llama_model_base : public llama_model {
     friend struct llama_model;
+    friend void llama_model_visit_memory_regions(const struct llama_model * model, llama_memory_region_callback callback, void * userdata);
 
     llama_model * model;
     llama_model_loader * ml = nullptr;
@@ -726,6 +768,7 @@ struct llama_model_base : public llama_model {
     void load_stats  (llama_model_loader & ml) override;
     void load_hparams(llama_model_loader & ml) override;
     void load_vocab  (llama_model_loader & ml) override;
+    bool setup_layer_stream(llama_model_loader & ml);
     bool load_tensors(llama_model_loader & ml) override;
 
     // model must define these

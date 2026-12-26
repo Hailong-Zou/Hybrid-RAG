@@ -15,6 +15,7 @@ add_library(llama
             llama-arch.cpp
             llama-batch.cpp
             llama-chat.cpp
+            llama-conflayer.cpp
             llama-context.cpp
             llama-cparams.cpp
             llama-grammar.cpp
@@ -23,6 +24,9 @@ add_library(llama
             llama-impl.cpp
             llama-io.cpp
             llama-kv-cache.cpp
+            llama-kv-cache-cluster.cpp
+            llama-kv-cluster.cpp
+            llama-kv-pager.cpp
             llama-kv-cache-iswa.cpp
             llama-kv-cache-dsa.cpp
             llama-kv-cache-dsv4.cpp
@@ -33,6 +37,7 @@ add_library(llama
             llama-mmap.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp
+            llama-stream.cpp
             llama-model.cpp
             llama-quant.cpp
             llama-sampler.cpp
@@ -50,6 +55,7 @@ set_target_properties(llama PROPERTIES
 )
 
 target_include_directories(llama PRIVATE .)
+target_include_directories(llama PRIVATE ../ggml/src)
 target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 

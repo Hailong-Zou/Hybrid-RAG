@@ -34,6 +34,11 @@
 #include <limits.h>
 #include <stdarg.h>
 #include <signal.h>
+#if defined(__linux__)
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <sys/resource.h>
+#endif
 #if defined(__gnu_linux__)
 #include <syscall.h>
 #endif
@@ -3332,6 +3337,68 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
     return ggml_threadpool_new_impl(tpp, NULL, NULL);
 }
 
+struct rag_verify_metadata {
+    bool enabled;
+    const void * context;
+    uint64_t parent, fragment;
+    int tokens;
+};
+#if defined(_MSC_VER)
+static __declspec(thread) struct rag_verify_metadata rag_verify;
+#else
+static _Thread_local struct rag_verify_metadata rag_verify;
+#endif
+
+bool ggml_cpu_rag_verify_trace(bool enabled) {
+    const bool previous = rag_verify.enabled;
+    const char * s = enabled ? getenv("LLAMA_RAG_VERIFY_OMP_TRACE") : NULL;
+    rag_verify.enabled = enabled && s && strcmp(s, "1") == 0;
+    return previous;
+}
+
+void ggml_cpu_rag_verify_bind(const void * context, uint64_t parent, uint64_t fragment, int tokens) {
+    if (!rag_verify.enabled) return;
+    rag_verify.context = context;
+    rag_verify.parent = parent;
+    rag_verify.fragment = fragment;
+    rag_verify.tokens = tokens;
+}
+
+struct rag_verify_thread {
+    int64_t tid, begin_us, end_us, cpu_ns, running_ns, runnable_ns, slices;
+    int sched_ok;
+};
+
+static void rag_verify_sample(struct rag_verify_thread * p, bool end) {
+#if defined(__linux__)
+    const int64_t tid = (int64_t) syscall(SYS_gettid);
+    struct timespec ts;
+    const bool cpu_ok = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0;
+    const int64_t cpu = cpu_ok ? (int64_t)ts.tv_sec*1000000000 + ts.tv_nsec : -1;
+    char path[96];
+    snprintf(path, sizeof(path), "/proc/self/task/%lld/schedstat", (long long)tid);
+    FILE * f = fopen(path, "r");
+    unsigned long long running = 0, waiting = 0, slices = 0;
+    const bool ok = f && fscanf(f, "%llu %llu %llu", &running, &waiting, &slices) == 3;
+    if (f) fclose(f);
+    if (!end) {
+        p->tid = tid; p->begin_us = ggml_time_us(); p->cpu_ns = cpu;
+        p->running_ns = running; p->runnable_ns = waiting; p->slices = slices; p->sched_ok = ok;
+    } else {
+        p->end_us = ggml_time_us();
+        p->cpu_ns = cpu_ok && p->cpu_ns >= 0 ? cpu-p->cpu_ns : -1;
+        p->sched_ok = p->sched_ok && ok && p->tid == tid;
+        p->running_ns = p->sched_ok ? (int64_t)running-p->running_ns : -1;
+        p->runnable_ns = p->sched_ok ? (int64_t)waiting-p->runnable_ns : -1;
+        p->slices = p->sched_ok ? (int64_t)slices-p->slices : -1;
+    }
+#else
+    (void)end;
+    p->tid = p->cpu_ns = p->running_ns = p->runnable_ns = p->slices = -1;
+    p->begin_us = p->end_us = 0; p->sched_ok = 0;
+#endif
+}
+
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_cpu_init();
 
@@ -3339,7 +3406,24 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     GGML_ASSERT(cplan->n_threads > 0);
     GGML_ASSERT(cplan->work_size == 0 || cplan->work_data != NULL);
 
-    int n_threads                               = cplan->n_threads;
+    const int requested_n_threads               = cplan->n_threads;
+    int n_threads                               = requested_n_threads;
+    const char * graph_trace_value = getenv("LLAMA_RAG_OMP_TEAM_TRACE");
+    const bool graph_trace = graph_trace_value != NULL && strcmp(graph_trace_value, "1") == 0;
+    const int64_t graph_start_us = graph_trace ? ggml_time_us() : 0;
+    const struct rag_verify_metadata probe = rag_verify;
+    const bool verify_trace = probe.enabled && probe.context && probe.fragment && probe.tokens > 1;
+    struct rag_verify_thread participants[32];
+    const int64_t verify_start = verify_trace ? ggml_time_us() : 0;
+    uint64_t shape = UINT64_C(1469598103934665603);
+    if (verify_trace) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const struct ggml_tensor * node = cgraph->nodes[i];
+            shape = (shape ^ (uint64_t)node->op) * UINT64_C(1099511628211);
+            for (int d = 0; d < GGML_MAX_DIMS; ++d)
+                shape = (shape ^ (uint64_t)node->ne[d]) * UINT64_C(1099511628211);
+        }
+    }
     struct ggml_threadpool * threadpool = cplan->threadpool;
 
     bool disposable_threadpool = false;
@@ -3378,11 +3462,15 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             if (ggml_thread_cpumask_is_valid(threadpool->workers[ith].cpumask)) {
                 ggml_thread_apply_affinity(threadpool->workers[ith].cpumask);
             }
+            if (verify_trace && ith < 32) rag_verify_sample(&participants[ith], false);
             ggml_graph_compute_thread(&threadpool->workers[ith]);
+            if (verify_trace && ith < 32) rag_verify_sample(&participants[ith], true);
         }
     } else {
         atomic_store_explicit(&threadpool->n_graph, 1, memory_order_relaxed);
+        if (verify_trace) rag_verify_sample(&participants[0], false);
         ggml_graph_compute_thread(&threadpool->workers[0]);
+        if (verify_trace) rag_verify_sample(&participants[0], true);
     }
 #else
     if (n_threads > threadpool->n_threads) {
@@ -3396,6 +3484,29 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     // This is a work thread too
     ggml_graph_compute_thread(&threadpool->workers[0]);
 #endif
+
+    if (verify_trace) {
+        const int64_t done = ggml_time_us();
+        fprintf(stderr, "RAG_VERIFY_OMP context=%p parent=%llu graph=%llu tokens=%d nodes=%d shape=%llu start_us=%lld end_us=%lld requested=%d team=%d participant_cap=32\n",
+            probe.context, (unsigned long long)probe.parent, (unsigned long long)probe.fragment,
+            probe.tokens, cgraph->n_nodes, (unsigned long long)shape,
+            (long long)verify_start, (long long)done, requested_n_threads, n_threads);
+        for (int i = 0; i < n_threads && i < 32; ++i) {
+            const struct rag_verify_thread * p = &participants[i];
+            fprintf(stderr, "RAG_VERIFY_THREAD context=%p graph=%llu ith=%d tid=%lld start_us=%lld end_us=%lld cpu_ns=%lld running_ns=%lld runnable_ns=%lld slices=%lld sched_ok=%d\n",
+                probe.context, (unsigned long long)probe.fragment, i, (long long)p->tid,
+                (long long)p->begin_us, (long long)p->end_us, (long long)p->cpu_ns,
+                (long long)p->running_ns, (long long)p->runnable_ns, (long long)p->slices, p->sched_ok);
+        }
+    }
+    if (graph_trace) {
+        const int64_t graph_end_us = ggml_time_us();
+        fprintf(stderr,
+                "RAG_OMP_GRAPH mono_start_us=%lld mono_end_us=%lld wall_us=%lld requested_threads=%d actual_threads=%d graph=%p nodes=%d\n",
+                (long long) graph_start_us, (long long) graph_end_us,
+                (long long) (graph_end_us - graph_start_us), requested_n_threads,
+                n_threads, (void *) cgraph, cgraph->n_nodes);
+    }
 
     // don't leave affinity set on the main thread
     clear_numa_thread_affinity();

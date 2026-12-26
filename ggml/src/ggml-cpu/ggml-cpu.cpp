@@ -9,6 +9,100 @@
 #include <cctype>
 #include <string>
 #include <vector>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <cstdio>
+#include <stdexcept>
+#include "rag-graph-gate.h"
+
+namespace {
+struct rag_graph_scope {
+    const void * context = nullptr;
+    int tokens = 0;
+    ggml_abort_callback abort = nullptr;
+    void * data = nullptr;
+    uint64_t parent = 0;
+};
+thread_local rag_graph_scope rag_scope;
+std::atomic<uint64_t> rag_parent_id{0}, rag_fragment_id{0};
+rag_graph_gate & rag_gate() {
+    static rag_graph_gate gate([] {
+        const char * s = std::getenv("LLAMA_RAG_CPU_GRAPH_MAX_CONCURRENCY");
+        if (!s) return 4u;
+        if (s[0] >= '2' && s[0] <= '4' && s[1] == '\0') return unsigned(s[0] - '0');
+        throw std::invalid_argument("LLAMA_RAG_CPU_GRAPH_MAX_CONCURRENCY must be 2, 3 or 4");
+    }());
+    return gate;
+}
+int64_t rag_clock_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+struct rag_abort_pair {
+    ggml_abort_callback original;
+    void * original_data;
+    rag_graph_scope scope;
+};
+bool rag_abort(void * data) {
+    auto & p = *static_cast<rag_abort_pair *>(data);
+    return rag_gate().stopped() || (p.original && p.original(p.original_data)) ||
+        (p.scope.abort && p.scope.abort(p.scope.data));
+}
+ggml_status rag_cpu_compute(ggml_cgraph * graph, ggml_cplan * plan) {
+    if (!rag_scope.context) return ggml_graph_compute(graph, plan);
+    auto & gate = rag_gate();
+    rag_abort_pair abort{plan->abort_callback, plan->abort_callback_data, rag_scope};
+    const int64_t requested = rag_clock_us();
+    const uint64_t id = ++rag_fragment_id;
+    unsigned depth = 0, active = 0;
+    int64_t started = 0, ended = 0;
+    ggml_status status;
+    {
+        rag_graph_gate::permit p;
+        // The gate mutex must not be re-entered by the waiting abort predicate.
+        auto cancelled = [](void * data) {
+            auto & a = *static_cast<rag_abort_pair *>(data);
+            return (a.original && a.original(a.original_data)) ||
+                (a.scope.abort && a.scope.abort(a.scope.data));
+        };
+        if (!gate.acquire(p, cancelled, &abort)) return GGML_STATUS_ABORTED;
+        depth = p.depth; active = p.active;
+        started = rag_clock_us();
+        ggml_cplan local = *plan;
+        local.abort_callback = rag_abort;
+        local.abort_callback_data = &abort;
+        ggml_cpu_rag_verify_bind(rag_scope.context, rag_scope.parent, id, rag_scope.tokens);
+        status = ggml_graph_compute(graph, &local);
+        ggml_cpu_rag_verify_bind(nullptr, 0, 0, 0);
+        ended = rag_clock_us();
+    }
+    static const bool trace = [] {
+        const char * s = std::getenv("LLAMA_RAG_CPU_GRAPH_SCHED_TRACE");
+        return s && std::strcmp(s, "1") == 0;
+    }();
+    if (trace) std::fprintf(stderr,
+        "RAG_CPU_GRAPH_SCHED context=%p parent=%llu graph=%llu type=%s tokens=%d request_us=%lld start_us=%lld end_us=%lld queue_us=%lld exec_us=%lld queue_depth=%u active_at_start=%u K=%u status=%d boundary=cpu_backend_fragment cgraph=%p\n",
+        rag_scope.context, (unsigned long long) rag_scope.parent, (unsigned long long) id,
+        rag_scope.tokens == 1 ? "single" : "unknown_multi",
+        rag_scope.tokens, (long long) requested, (long long) started, (long long) ended,
+        (long long) (started-requested), (long long) (ended-started), depth, active, gate.limit(), int(status), (void *)graph);
+    return status;
+}
+}
+void ggml_cpu_rag_graph_scope(const void * context, int tokens, ggml_abort_callback abort, void * data) {
+    (void) rag_gate();
+    rag_scope = {context, tokens, abort, data, ++rag_parent_id};
+}
+void ggml_cpu_rag_graph_scope_clear() { rag_scope = {}; }
+void ggml_cpu_rag_graph_metadata(const void * context, int tokens) {
+    rag_scope.context = context;
+    rag_scope.tokens = tokens;
+    rag_scope.parent = context ? ++rag_parent_id : 0;
+}
+void ggml_cpu_rag_graph_notify_cancel() { rag_gate().notify(); }
+void ggml_cpu_rag_graph_shutdown() { rag_gate().stop(); }
 
 #ifdef GGML_USE_CPU_HBM
 #    include "hbm.h"
@@ -162,7 +256,7 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
 static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
 
-    return ggml_graph_compute(&cpu_plan->cgraph, &cpu_plan->cplan);
+    return rag_cpu_compute(&cpu_plan->cgraph, &cpu_plan->cplan);
 
     GGML_UNUSED(backend);
 }
@@ -187,7 +281,7 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
     cplan.abort_callback_data = cpu_ctx->abort_callback_data;
     cplan.use_ref             = cpu_ctx->use_ref;
 
-    return ggml_graph_compute(cgraph, &cplan);
+    return rag_cpu_compute(cgraph, &cplan);
 }
 
 static const struct ggml_backend_i ggml_backend_cpu_i = {

@@ -1,23 +1,376 @@
 #include "llama-context.h"
+#include "llama-stream.h"
 
 #include "ggml.h"
+#include "ggml-cpu.h"
 #include "llama-arch.h"
+
+#include <sys/mman.h>
+#include <unistd.h>
+#include <atomic>
+#include <future>
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
+#include "llama-kv-cache-cluster.h"
 #include "llama-model.h"
 #include "llama-ext.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <cinttypes>
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+
+// Per-chunk weight offload: when --layer-chunks N is active, the scheduler's eval
+// callback makes the graph compute in chunks of N computed layers each. As soon as a
+// chunk's nodes finish, its weights are madvise(PAGEOUT)'d and the next chunk is
+// prefetched, so only ~N layers of the model weights are resident at any time.
+// The chunking is skip-aware: in a skip-graph (ConfLayers draft) only the non-skipped
+// layers are counted and pinned, so the draft's working set jumps over the skipped
+// layers while the full model (verify) chunks over every layer.
+struct llama_layer_chunk_offload {
+    const llama_model * model = nullptr;
+    int layers_per_chunk = 0; // layer indices per round (per_round); 0 = offload disabled
+    // boundaries[c] = first graph node of chunk c (c in [1, n_chunks)); [0] unused
+    std::vector<ggml_tensor *> boundaries;
+    // ranges[c] = layer index window [lo, hi) of round c; only its active layers stream
+    std::vector<std::pair<int,int>> ranges;
+    // protect set for this offload: the graph's skip set (draft jumps over it) or the
+    // resident set (never evict, stream only the complement). madvise skips these layers.
+    std::vector<bool> layer_skip;
+    // how many chunks ahead to prefetch during the current chunk's compute;
+    // overlaps the next chunk's flash read with this chunk's matmuls
+    int prefetch_depth = 1;
+    // eviction advice for finished chunks: MADV_PAGEOUT (frees memory, re-reads
+    // from flash) or MADV_COLD (stays resident but reclaimable -> faster gen)
+    int evict_advice = MADV_PAGEOUT;
+    ggml_backend_sched_eval_callback user_cb = nullptr;
+    void * user_cb_ud = nullptr;
+    uint64_t setup_count = 0;
+    uint64_t active_setup_count = 0;
+    uint64_t switch_count = 0;
+    uint64_t prefetch_count = 0;
+    int last_boundaries_found = 0;
+    int last_boundaries_expected = 0;
+
+    // Diagnostic timing:
+    // previous boundary callback exit time within the same graph evaluation.
+    int64_t last_boundary_cb_exit_us = 0;
+
+    // Runtime REPACK residency uses the same synchronized graph boundaries
+    // as mmap paging, but replaces physical slot contents instead of madvise.
+    bool mmap_residency = false;
+    bool repack_residency = false;
+    bool repack_failed = false;
+    bool lifecycle_log_emitted = false;
+};
+
+// LLAMA_LAYER_CHUNKS_ADVICE=cold -> MADV_COLD (keep weights resident, faster gen),
+// otherwise MADV_PAGEOUT (evict to flash, lower peak)
+static int llama_layer_chunk_evict_advice() {
+    const char * a = getenv("LLAMA_LAYER_CHUNKS_ADVICE");
+    if (a && strcmp(a, "cold") == 0) {
+        return MADV_COLD;
+    }
+    return MADV_PAGEOUT;
+}
+
+static bool llama_eval_cb_layer_chunk_offload(ggml_tensor * t, bool ask, void * user_data) {
+    auto * d = static_cast<llama_layer_chunk_offload *>(user_data);
+
+    if (ask) {
+        // force a compute-group boundary at the first node of each chunk (c >= 1)
+        for (size_t c = 1; c < d->boundaries.size(); ++c) {
+            if (d->boundaries[c] == t) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // !ask: the boundary node of chunk c was just computed; chunk (c-1) is fully done
+    int c = -1;
+    for (size_t i = 1; i < d->boundaries.size(); ++i) {
+        if (d->boundaries[i] == t) {
+            c = (int) i;
+            break;
+        }
+    }
+    const int64_t chunk_cb_entry_us =
+            c >= 1 ? ggml_time_us() : 0;
+
+    const double chunk_between_ms =
+            c >= 1 && d->last_boundary_cb_exit_us > 0
+                ? (chunk_cb_entry_us - d->last_boundary_cb_exit_us) / 1000.0
+                : 0.0;
+
+    if (c >= 1 &&
+            d->model &&
+            d->layers_per_chunk > 0 &&
+            (int) d->ranges.size() > c) {
+        const int n_chunks = (int) d->ranges.size();
+        d->switch_count++;
+
+        double mmap_evict_ms = 0.0;
+        double mmap_current_willneed_ms = 0.0;
+        double mmap_ahead_willneed_ms = 0.0;
+        double repack_residency_ms = 0.0;
+
+        // mmap paging and physical REPACK residency are independent
+        // capabilities. CPU decode uses both simultaneously:
+        //   CPU_Mapped  -> madvise paging
+        //   CPU_REPACK  -> two-slot physical residency.
+        if (d->mmap_residency && d->evict_advice != MADV_COLD) {
+            int64_t t0 = ggml_time_us();
+
+            if (!d->lifecycle_log_emitted) {
+                fprintf(stderr,
+                        "LAYER_GROUP_UNLOAD_BEGIN group=%d range=%d:%d "
+                        "mechanism=madvise_pageout\n",
+                        c - 1,
+                        d->ranges[c - 1].first,
+                        d->ranges[c - 1].second);
+            }
+
+            d->model->madvise_layer_weights(
+                    d->ranges[c - 1].first,
+                    d->ranges[c - 1].second,
+                    d->evict_advice,
+                    d->layer_skip);
+
+            mmap_evict_ms = (ggml_time_us() - t0) / 1000.0;
+
+            if (!d->lifecycle_log_emitted) {
+                fprintf(stderr,
+                        "LAYER_GROUP_UNLOAD_END group=%d range=%d:%d "
+                        "mechanism=madvise_pageout completion=advised\n",
+                        c - 1,
+                        d->ranges[c - 1].first,
+                        d->ranges[c - 1].second);
+                fprintf(stderr,
+                        "LAYER_GROUP_LOAD_BEGIN group=%d range=%d:%d "
+                        "mechanism=madvise_willneed\n",
+                        c,
+                        d->ranges[c].first,
+                        d->ranges[c].second);
+            }
+
+            t0 = ggml_time_us();
+
+            d->model->madvise_layer_weights(
+                    d->ranges[c].first,
+                    d->ranges[c].second,
+                    MADV_WILLNEED,
+                    d->layer_skip);
+
+            mmap_current_willneed_ms =
+                    (ggml_time_us() - t0) / 1000.0;
+
+            t0 = ggml_time_us();
+
+            if (!d->lifecycle_log_emitted) {
+                fprintf(stderr,
+                        "LAYER_GROUP_LOAD_END group=%d range=%d:%d "
+                        "mechanism=madvise_willneed completion=advised\n",
+                        c,
+                        d->ranges[c].first,
+                        d->ranges[c].second);
+                d->lifecycle_log_emitted = true;
+            }
+
+            for (int k = 1; k <= d->prefetch_depth; ++k) {
+                const int nc = c + k;
+                if (nc < n_chunks) {
+                    d->prefetch_count++;
+                    d->model->madvise_layer_weights(
+                            d->ranges[nc].first,
+                            d->ranges[nc].second,
+                            MADV_WILLNEED,
+                            d->layer_skip);
+                }
+            }
+
+            mmap_ahead_willneed_ms =
+                    (ggml_time_us() - t0) / 1000.0;
+        }
+
+        const int64_t repack_t0_us =
+                d->repack_residency ? ggml_time_us() : 0;
+
+        if (d->repack_residency) {
+            const bool single_slot = d->model->repack_single_slot_mode();
+            if (single_slot) {
+                // The previous chunk has completed; load only this group.
+                if (!d->model->repack_load_chunk(c)) {
+                    d->repack_failed = true;
+                    LLAMA_LOG_ERROR(
+                            "REPACK_SINGLE_SLOT_LOAD_FAIL: finished_chunk=%d current_chunk=%d\n",
+                            c - 1,
+                            c);
+                    return false;
+                }
+                LLAMA_LOG_INFO(
+                        "REPACK_SINGLE_SLOT_ADVANCE: finished_chunk=%d current_chunk=%d slot=0 ahead=0\n",
+                        c - 1,
+                        c);
+            }
+            const bool step2_async_set =
+                    !single_slot && d->model->repack_async_backend_set_enabled();
+
+            if (step2_async_set) {
+                // Full async REPACK path: HTP_REPACK, or CPU_REPACK
+                // when LLAMA_REPACK_ASYNC_CPU=1.
+                //
+                // At this boundary the scheduler has synchronized HTP, so
+                // chunk c-1 has completed.  Before chunk c begins, ensure its
+                // asynchronously prepared parity slot is complete.  Then use
+                // the slot released by c-1 to prepare chunk c+1 while HTP
+                // computes chunk c in the opposite slot.
+                if (c >= 2) {
+                    if (!d->model->repack_load_chunk(c)) {
+                        d->repack_failed = true;
+
+                        LLAMA_LOG_ERROR(
+                                "REPACK_ASYNC_STEP2_WAIT_FAIL: "
+                                "current_chunk=%d\n",
+                                c);
+                        return false;
+                    }
+                }
+
+                const int next_chunk = c + 1;
+
+                // c==0 has no released previous chunk.  Chunks 0 and 1 were
+                // restored synchronously before graph execution.  The first
+                // legal Step-2 overwrite is therefore chunk2 -> slot0 at the
+                // boundary entering chunk1.
+                if (c >= 1 && next_chunk < n_chunks) {
+                    d->prefetch_count++;
+
+                    LLAMA_LOG_INFO(
+                            "REPACK_ASYNC_STEP2_RELEASE: "
+                            "finished_chunk=%d current_chunk=%d "
+                            "replacement_chunk=%d slot=%d\n",
+                            c - 1,
+                            c,
+                            next_chunk,
+                            next_chunk & 1);
+
+                    if (!d->model->repack_prefetch_chunk_async(next_chunk)) {
+                        // Correctness-first fallback: the destination slot is
+                        // already free at this boundary, so synchronous load
+                        // is safe if worker creation fails.
+                        LLAMA_LOG_WARN(
+                                "REPACK_ASYNC_STEP2_FALLBACK: chunk=%d "
+                                "action=sync_load\n",
+                                next_chunk);
+
+                        if (!d->model->repack_load_chunk(next_chunk)) {
+                            d->repack_failed = true;
+                            return false;
+                        }
+                    }
+                }
+            } else if (!single_slot) {
+                // Step 1 fallback.
+                // Synchronously materialize the next physical chunk, then
+                // pre-read the following chunk from GGUF/Flash into DRAM.
+                const int next_chunk = c + 1;
+
+                if (next_chunk < n_chunks) {
+                    d->prefetch_count++;
+
+                    LLAMA_LOG_INFO(
+                            "REPACK_CHUNK_RELEASE: finished_chunk=%d "
+                            "replacement_chunk=%d slot=%d\n",
+                            c - 1,
+                            next_chunk,
+                            next_chunk & 1);
+
+                    if (!d->model->repack_load_chunk(next_chunk)) {
+                        d->repack_failed = true;
+
+                        LLAMA_LOG_ERROR(
+                                "REPACK_CHUNK_SWITCH_FAIL: "
+                                "finished_chunk=%d next_chunk=%d\n",
+                                c - 1,
+                                next_chunk);
+
+                        return false;
+                    }
+
+                    const int prefetch_chunk = next_chunk + 1;
+
+                    if (prefetch_chunk < n_chunks) {
+                        if (!d->model->repack_prefetch_chunk_async(
+                                    prefetch_chunk)) {
+                            LLAMA_LOG_WARN(
+                                    "REPACK_ASYNC_PREFETCH_FALLBACK: "
+                                    "chunk=%d action=sync_on_demand\n",
+                                    prefetch_chunk);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (d->repack_residency) {
+            repack_residency_ms =
+                    (ggml_time_us() - repack_t0_us) / 1000.0;
+        }
+
+        const double residency_known_ms =
+                mmap_evict_ms +
+                mmap_current_willneed_ms +
+                mmap_ahead_willneed_ms +
+                repack_residency_ms;
+
+        LLAMA_LOG_WARN(
+                "LAYER_RESIDENCY_TIMING: context=%p chunk=%d "
+                "mmap=%d repack=%d "
+                "evict_ms=%.3f current_willneed_ms=%.3f "
+                "ahead_willneed_ms=%.3f repack_ms=%.3f "
+                "known_ms=%.3f\n",
+                (void *) d,
+                c,
+                d->mmap_residency ? 1 : 0,
+                d->repack_residency ? 1 : 0,
+                mmap_evict_ms,
+                mmap_current_willneed_ms,
+                mmap_ahead_willneed_ms,
+                repack_residency_ms,
+                residency_known_ms);
+    }
+
+    if (c >= 1) {
+        const int64_t chunk_cb_exit_us = ggml_time_us();
+        const double chunk_callback_ms =
+                (chunk_cb_exit_us - chunk_cb_entry_us) / 1000.0;
+
+        LLAMA_LOG_WARN(
+                "LAYER_CHUNK_TIMING: context=%p chunk=%d "
+                "between_ms=%.3f callback_ms=%.3f\n",
+                (void *) d,
+                c,
+                chunk_between_ms,
+                chunk_callback_ms);
+
+        d->last_boundary_cb_exit_us = chunk_cb_exit_us;
+    }
+
+    if (d->user_cb) {
+        return d->user_cb(t, false, d->user_cb_ud);
+    }
+    return true;
+}
 
 //
 // llama_context
@@ -245,6 +598,24 @@ llama_context::llama_context(
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
 
+    cparams.cluster_attn           = params.cluster_attn;
+    cparams.cluster_k              = params.cluster_k;
+    cparams.cluster_var_threshold   = params.cluster_var_threshold;
+    cparams.max_resident_clusters   = params.max_resident_clusters;
+    cparams.cluster_update_interval = params.cluster_update_interval;
+    cparams.cluster_topk_tokens     = params.cluster_topk_tokens;
+    cparams.cluster_max_prefetch    = params.cluster_max_prefetch;
+    cparams.cluster_score_select    = params.cluster_score_select;
+    cparams.layer_chunks            = params.layer_chunks;
+
+    if (cparams.layer_chunks > 0) {
+        fprintf(stderr,
+                "LAYER_CONTEXT_CONFIG: context=%p chunks=%d mmap_weights=%d "
+                "cluster_attn=%d n_ctx=%u n_seq_max=%u\n",
+                (void *) this, cparams.layer_chunks,
+                (int) model.supports_mmap_weight_offload(),
+                (int) cparams.cluster_attn, cparams.n_ctx, cparams.n_seq_max);
+    }
     // initialized later
     cparams.pipeline_parallel = false;
 
@@ -448,9 +819,308 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+    stream_ring = model.get_stream() && model.get_stream()->enabled();
+    if (stream_ring) {
+        // Several contexts may share one ring: they join as consumers and the ring
+        // holds one window for the whole cohort. Only the cohort being full is fatal.
+        stream_consumer = model.get_stream()->attach_consumer();
+        if (stream_consumer == llama_stream::LLAMA_STREAM_CONSUMER_NONE) {
+            throw std::runtime_error("model ring already has the maximum number of consumers");
+        }
+    }
 }
 
+struct llama_layer_ring_offload {
+    std::vector<int32_t>       plan;        // layers this graph computes, ascending
+    std::vector<ggml_tensor *> boundaries;  // boundaries[k] = the first node of layer plan[k]
+    std::unordered_map<const ggml_tensor *, int32_t> node_pos;
+
+    // Force a compute-group boundary every this many layers instead of at every one.
+    // Slots stay one layer each; only the sync points get coarser. Bounded by the slot
+    // count: the reader can only run n_slots ahead of the last released layer, so a
+    // group of K layers is guaranteed resident only while K <= n_slots.
+    // (LLAMA_STREAM_BOUNDARY_EVERY, default 1 = the original per-layer behaviour.)
+    int boundary_every = 1;
+
+    // Same cycle split the madvise probe does (LLAMA_LAYER_CHUNKS_PROFILE=1), so the
+    // two engines' numbers are directly comparable:
+    //   scan  = the scheduler walks the group's nodes calling us for each one
+    //   group = that group computes and synchronizes (includes the slot wait)
+    bool     profile       = false;
+    int64_t  t_ask_us      = 0;
+    int64_t  t_prev_end_us = 0;
+    uint64_t n_cycle       = 0;
+    uint64_t n_cb          = 0;
+    double   scan_ms       = 0.0;
+    double   group_ms      = 0.0;
+    double   cb_ms         = 0.0;
+};
+
+// A streamed layer's weights arrive in a ring slot while the graph is already
+// running, so the compute has to stop at the first node that reads them. The
+// scheduler's eval callback is that stopping point: returning true from the ask call
+// ends the current compute group *before* this node, and the groups are synchronized,
+// so waiting here waits with nothing else in flight.
+bool llama_context::eval_cb_layer_ring(ggml_tensor * t, bool ask, void * user_data) {
+    auto * ctx    = static_cast<llama_context *>(user_data);
+    auto * stream = ctx->model.get_stream();
+    auto * d      = ctx->ring_offload.get();
+
+    const int64_t t_enter = (d != nullptr && d->profile) ? ggml_time_us() : 0;
+
+    int32_t pos = -1;
+    if (stream != nullptr && d != nullptr) {
+        const auto it = d->node_pos.find(t);
+        if (it != d->node_pos.end()) {
+            pos = it->second;
+        }
+    }
+
+    if (ask) {
+        if (pos >= 0) {
+            // The compute group that runs next is [b_{pos-1}, b_pos], which reads
+            // plan[pos-1] -- NOT plan[pos]. Waiting for plan[pos] here would hold two
+            // groups at once (plan[pos-1] is only released at the matching !ask below,
+            // after this group computes), and with the fixed grid slot = group %
+            // n_slots those two groups can land in the SAME slot when a skip set makes
+            // plan[pos] == plan[pos-1] + n_slots. Wait for the group about to be read.
+            if (d != nullptr && d->profile) {
+                d->t_ask_us = ggml_time_us();
+            }
+            if (pos >= 1) {
+                stream->wait_ready(ctx->stream_consumer, (uint32_t) d->plan[(size_t) (pos - 1)]);
+            }
+        }
+        // true here means "end the current compute group before this node", which is
+        // wanted only at a layer boundary; elsewhere it must stay false or the graph
+        // would be cut at every node
+        const bool need_boundary = pos >= 0;
+        const bool user_need = ctx->cparams.cb_eval != nullptr && ctx->cparams.cb_eval(t, ask, ctx->cparams.cb_eval_user_data);
+        const bool ret = need_boundary || user_need;
+        if (d != nullptr && d->profile) {
+            d->cb_ms += (ggml_time_us() - t_enter) / 1000.0;
+            d->n_cb++;
+        }
+        return ret;
+    }
+
+    // !ask runs after the group ending at this boundary node has been computed. That
+    // group holds the tail of the previous layer (the nodes after its own boundary),
+    // so only now is its slot free. Releasing it at the next ask would be too early:
+    // the scheduler finds a group's end before computing it, so those nodes have not
+    // run yet at that point.
+    const int64_t t_now = (d != nullptr && d->profile) ? ggml_time_us() : 0;
+    if (d != nullptr && d->profile) {
+        if (d->t_prev_end_us != 0 && d->t_ask_us >= d->t_prev_end_us) {
+            d->scan_ms += (d->t_ask_us - d->t_prev_end_us) / 1000.0;
+        }
+        if (d->t_ask_us != 0 && t_now >= d->t_ask_us) {
+            d->group_ms += (t_now - d->t_ask_us) / 1000.0;
+            d->n_cycle++;
+        }
+    }
+
+    // The group ending here read plan[pos-1]; release its slot.
+    if (pos >= 1) {
+        stream->mark_done(ctx->stream_consumer, (uint32_t) d->plan[(size_t) (pos - 1)]);
+    }
+    // The final group [b_{n-1}, end] reads plan[n-1] and has no boundary of its own to
+    // wait at, so wait for it now that plan[n-2] is released. With only one group
+    // (pos == 0) it is the first AND last boundary, so plan[0] is waited here.
+    if (pos == (int32_t) d->plan.size() - 1) {
+        stream->wait_ready(ctx->stream_consumer, (uint32_t) d->plan[(size_t) pos]);
+    }
+
+    const bool ret = ctx->cparams.cb_eval != nullptr
+        ? ctx->cparams.cb_eval(t, ask, ctx->cparams.cb_eval_user_data)
+        : true;
+
+    if (d != nullptr && d->profile) {
+        const int64_t t_exit = ggml_time_us();
+        d->cb_ms += (t_exit - t_enter) / 1000.0;
+        d->n_cb++;
+        d->t_prev_end_us = t_exit;
+        if (d->n_cycle > 0 && d->n_cycle % 256 == 0) {
+            const double nc  = (double) d->n_cycle;
+            const double sc  = d->scan_ms  / nc;
+            const double gr  = d->group_ms / nc;
+            const double tot = sc + gr;
+            LLAMA_LOG_INFO("%s: ring cycle over %llu cycles, %.1f ms per layer:\n"
+                           "%s:   switch / scheduler-scan   %7.2f ms (%3.0f%%)  (our handler %.2f ms over %llu calls)\n"
+                           "%s:   compute + sync + wait     %7.2f ms (%3.0f%%)\n",
+                           __func__, (unsigned long long) d->n_cycle, tot,
+                           __func__, sc, tot > 0.0 ? 100.0 * sc / tot : 0.0,
+                           d->cb_ms / nc, (unsigned long long) (d->n_cb / (uint64_t) nc),
+                           __func__, gr, tot > 0.0 ? 100.0 * gr / tot : 0.0);
+        }
+    }
+    return ret;
+}
+
+void llama_context::setup_layer_ring_stream() {
+    llama_stream * stream = model.get_stream();
+    auto * res = gf_res_prev.get();
+    auto * gf  = res->get_gf();
+    if (stream == nullptr || !stream->enabled() || gf == nullptr || stream_consumer < 0) {
+        return;
+    }
+
+    const int n_nodes = ggml_graph_n_nodes(gf);
+
+    // The plan is what the graph reads, not what a mask says it should. A skipped
+    // layer's ops are never built, so its weights are consumed nowhere and it simply
+    // does not appear; MTP and partial-layer graphs fall out the same way.
+    std::unordered_map<int32_t, int32_t> first_use; // layer -> node index of its first weight consumer
+    for (int i = 0; i < n_nodes; ++i) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (node->src[j] == nullptr) {
+                continue;
+            }
+            const int32_t il = stream->layer_of(node->src[j]);
+            if (il >= 0) {
+                first_use.emplace(il, i);
+            }
+        }
+    }
+    if (first_use.empty()) {
+        // reads nothing: declare that, so this consumer does not hold the ring's
+        // groups hostage while it computes
+        stream->set_plan(stream_consumer, {});
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        return; // this graph reads none of the streamed weights
+    }
+
+    if (!ring_offload) {
+        ring_offload = std::make_unique<llama_layer_ring_offload>();
+    }
+    auto * d = ring_offload.get();
+    d->profile = getenv("LLAMA_LAYER_CHUNKS_PROFILE") != nullptr;
+    // LLAMA_STREAM_BOUNDARY_EVERY: coarser sync points, same per-layer slots.
+    // A group's boundary fires BEFORE that group computes, so at boundary pos the
+    // previous K layers are still resident and unreleased; the reader can only reach
+    // pos - K - 1 + n_slots, and the group needs up to pos + K - 1. That gives 2K <=
+    // n_slots -- anything larger deadlocks, which is why this is clamped rather than
+    // trusted (a K > n_slots/2 run hangs on the first boundary, it does not crash).
+    d->boundary_every = 1;
+    if (const char * be = getenv("LLAMA_STREAM_BOUNDARY_EVERY")) {
+        const int v = atoi(be);
+        if (v != 1) throw std::invalid_argument("ring A requires boundary_every=1");
+        if (v >= 1) {
+            d->boundary_every = std::min(v, std::max(1, stream->n_slots() / 2));
+        }
+    }
+    d->plan.clear();
+    d->node_pos.clear();
+    // One sync point per stream group: the boundary is the first weight consumer of
+    // the group's lowest layer the graph reads, so the whole group is resident before
+    // any of its layers computes. The stream maps the representative back to the
+    // group, so the rest of this function is unchanged.
+    {
+        const int32_t chunk = stream->chunk_layers();
+        std::unordered_map<int32_t, int32_t> group_rep; // group -> lowest layer read in it
+        std::vector<int32_t> read_layers;
+        read_layers.reserve(first_use.size());
+        for (const auto & e : first_use) {
+            const int32_t g = e.first / chunk;
+            const auto it = group_rep.find(g);
+            if (it == group_rep.end() || e.first < it->second) {
+                group_rep[g] = e.first;
+            }
+            read_layers.push_back(e.first);
+        }
+        for (const auto & e : group_rep) {
+            d->plan.push_back(e.second);
+        }
+        std::sort(d->plan.begin(), d->plan.end());
+        // the ring needs the full set of layers this graph reads: groups outside it
+        // are skipped by this consumer and must not hold their slots
+        stream->set_plan(stream_consumer, read_layers);
+        if (getenv("RING_DBG")) {
+            std::string ls;
+            std::sort(read_layers.begin(), read_layers.end());
+            for (int32_t x : read_layers) ls += std::to_string(x) + ",";
+            fprintf(stderr, "RING_PLAN cid=%d layers=%s\n", stream_consumer, ls.c_str());
+        }
+    }
+    d->boundaries.assign(d->plan.size(), nullptr);
+
+    // Every layer needs a boundary or the compute would read whatever happens to be
+    // in its slot. The weight consumer found above is one by construction, so it is
+    // the guarantee. The layer's input node is earlier (it is the norm that runs
+    // before the first matmul) and therefore cheaper to wait at, but only a handful
+    // of arch graphs record t_layer_inp, so it is an optimisation, not the plan.
+    int n_from_input = 0;
+    for (size_t k = 0; k < d->plan.size(); ++k) {
+        // only every boundary_every-th layer gets a sync point; the rest ride along in
+        // the current group (their slots are guaranteed resident by the lookahead)
+        if ((int) k % d->boundary_every != 0) {
+            continue;
+        }
+        const int32_t il = d->plan[k];
+        ggml_tensor * best = ggml_graph_node(gf, first_use[il]);
+        ggml_tensor * h_in = res->get_layer_inp(il);
+        if (h_in != nullptr) {
+            for (int i = 0; i < n_nodes && i <= first_use[il]; ++i) {
+                ggml_tensor * node = ggml_graph_node(gf, i);
+                bool hit = false;
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (node->src[j] == h_in) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) {
+                    best = node;
+                    n_from_input++;
+                    break;
+                }
+            }
+        }
+        d->boundaries[k] = best;
+        const auto prev = d->node_pos.emplace(best, (int32_t) k);
+        if (!prev.second) {
+            LLAMA_LOG_ERROR("%s: layers %d and %d share boundary node %s; the ring cannot tell them apart\n",
+                            __func__, d->plan[(size_t) prev.first->second], il, ggml_get_name(best));
+            throw std::runtime_error("duplicate ring graph boundary");
+        }
+    }
+
+    ggml_backend_sched_set_eval_callback(sched.get(), eval_cb_layer_ring, this);
+
+    LLAMA_LOG_INFO("%s: ring streaming active: %zu groups of <= %d layers, %d boundaries from the layer input, %d from a weight\n",
+                   __func__, d->plan.size(), stream->chunk_layers(), n_from_input, (int) d->plan.size() - n_from_input);
+}
+
+// Compute per-chunk boundaries from the current graph and install the eval callback.
+// Called after the graph is built; must be called again whenever the graph is rebuilt.
+// Fallback (no layer-chunks / invalid config): install the user callback unchanged.
 llama_context::~llama_context() {
+    if (stream_consumer >= 0) {
+        model.get_stream()->end_compute(stream_consumer);
+        model.get_stream()->detach_consumer(stream_consumer);
+        stream_consumer = -1;
+    }
+    if (cparams.layer_chunks > 0) {
+        const auto * d = lc_offload.get();
+        fprintf(stderr,
+                "LAYER_CHUNK_SUMMARY: context=%p active=%d chunks=%d layers=%d "
+                "setup_count=%llu active_setup_count=%llu switch_count=%llu prefetch_count=%llu "
+                "boundaries_found=%d boundaries_expected=%d prefetch_depth=%d evict_advice=%d mmap_weights=%d\n",
+                (void *) this,
+                d ? 1 : 0,
+                cparams.layer_chunks,
+                (int) model.hparams.n_layer(),
+                (unsigned long long) (d ? d->setup_count : 0),
+                (unsigned long long) (d ? d->active_setup_count : 0),
+                (unsigned long long) (d ? d->switch_count : 0),
+                (unsigned long long) (d ? d->prefetch_count : 0),
+                d ? d->last_boundaries_found : 0,
+                d ? d->last_boundaries_expected : 0,
+                d ? d->prefetch_depth : 0,
+                d ? d->evict_advice : 0,
+                model.supports_mmap_weight_offload() ? 1 : 0);
+    }
     if (!model.hparams.no_alloc) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_t             backend = backend_ptrs[i];
@@ -1154,6 +1824,85 @@ void llama_context::set_causal_attn(bool value) {
     sched_need_reserve = true;
 }
 
+void llama_context::set_layer_skip(const std::vector<int32_t> & skip_layers) {
+    std::vector<bool> mask(model.hparams.n_layer(), false);
+
+    for (int32_t il : skip_layers) {
+        if (il >= 0 && il < (int32_t) mask.size()) {
+            mask[il] = true;
+        }
+    }
+
+    if (mask == cparams.layer_skip) {
+        return; // unchanged: keep the graph and offload setup as-is
+    }
+
+    cparams.layer_skip = std::move(mask);
+
+    // a different skip set changes the graph topology, which the next decode rebuilds
+    // via can_reuse(). No sched_need_reserve here: the reserve graphs are worst-case
+    // full-model shapes and do not depend on the skip mask.
+}
+
+void llama_context::set_resident_layers(const std::vector<int32_t> & resident_layers, bool prefault_stream) {
+    cparams.resident_layers.assign(model.hparams.n_layer(), false);
+    int n_resident = 0;
+    for (int32_t il : resident_layers) {
+        if (il >= 0 && il < (int32_t) cparams.resident_layers.size() && !cparams.resident_layers[il]) {
+            cparams.resident_layers[il] = true;
+            n_resident++;
+        }
+    }
+
+    // In ring mode skip the model-level madvise: the streamed layers live in the
+    // ring's slots, not in the mmap the advice touches, and the model (and so its
+    // mappings) is now shared by every decode context -- several ConFLayer optimizers
+    // calling madvise on the same mappings would just overwrite each other.
+    if (cparams.layer_chunks <= 0 || n_resident == 0 || stream_ring) {
+        // empty resident -> legacy all-stream behavior; the offload mask changes -> rebuild.
+        //
+        // In ring mode the advice is skipped on purpose: the layer weights live in the
+        // ring's slots, not in the mmap the advice would touch, and the model (and so
+        // its mappings) is now shared by every decode context -- four ConFLayer
+        // optimizers calling madvise on the same mappings would just overwrite each
+        // other. The resident mask is still recorded for the callers that read it.
+        sched_need_reserve = true;
+        return;
+    }
+
+    // establish the resident/stream split before the next decode: evict the stream set
+    // first, then (SD only) fault in the stream set for the verify phase. The pure-skip
+    // path passes prefault_stream=false: its stream set is never computed by the skip
+    // graph, so prefaulting it would only pin pages and raise peak memory.
+    model.madvise_layer_weights(0, model.hparams.n_layer(), MADV_PAGEOUT, cparams.resident_layers);
+    std::vector<bool> stream(cparams.resident_layers.size());
+    int n_stream = 0;
+    for (size_t i = 0; i < stream.size(); ++i) {
+        stream[i] = !cparams.resident_layers[i];
+        if (stream[i]) n_stream++;
+    }
+    if (prefault_stream) {
+        model.madvise_layer_weights(0, model.hparams.n_layer(), MADV_WILLNEED, stream);
+    }
+
+    // a different resident set changes the chunk boundaries -> rebuild
+    sched_need_reserve = true;
+    LLAMA_LOG_INFO("%s: resident layers set: %d layers, stream %d\n", __func__, n_resident, n_stream);
+}
+
+void llama_context::set_intermediate_capture(bool value) {
+    if (capture_intermediate == value) {
+        return;
+    }
+
+    capture_intermediate = value;
+    cap_attn.assign(LLAMA_MAX_LAYERS, nullptr);
+    cap_ffn.assign(LLAMA_MAX_LAYERS, nullptr);
+
+    // marking extra tensors as outputs changes the graph topology -> rebuild on the next decode
+    sched_need_reserve = true;
+}
+
 void llama_context::set_warmup(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -1307,12 +2056,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_synchronize(sched.get());
         }
 
+        // sched_reserve() can make the very first real decode reuse an
+        // already-built graph. Install the layer callback here as well;
+        // otherwise --layer-chunks is silently inactive for every reused
+        // graph even though the request parameter is set.
+        if (stream_ring) setup_layer_ring_stream(); else setup_layer_chunk_offload();
+
         n_reused++;
     } else {
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
 
@@ -1325,6 +2079,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
+
+        // install the scheduler eval callback (per-chunk weight offload, or the
+        // user callback unchanged when --layer-chunks is inactive)
+        if (stream_ring) setup_layer_ring_stream(); else setup_layer_chunk_offload();
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
@@ -1343,16 +2101,198 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    ggml_status status;
+    auto * stream = stream_ring ? model.get_stream() : nullptr;
+    try {
+        if (stream) stream->begin_compute(stream_consumer);
+        status = graph_compute(res->get_gf(), ubatch.n_tokens);
+    } catch (const std::exception & e) {
+        if (stream) stream->end_compute(stream_consumer);
+        LLAMA_LOG_ERROR("ring compute failed: %s\n", e.what());
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
+    if (stream) stream->end_compute(stream_consumer);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
     }
 
+    if (lc_offload && lc_offload->repack_failed) {
+        LLAMA_LOG_ERROR(
+                "%s: REPACK chunk residency failed during graph execution\n",
+                __func__);
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
+
     ret = GGML_STATUS_SUCCESS;
 
     return res;
+}
+
+// Compute per-chunk boundaries from the current graph and install the eval callback.
+// Called after the graph is built; must be called again whenever the graph is rebuilt.
+// Fallback (no layer-chunks / invalid config): install the user callback unchanged.
+void llama_context::setup_layer_chunk_offload() {
+    // layer_chunks = number of rounds to stream the whole model in, not layers per
+    // step. Each round owns a per_round-wide window of layer indices
+    // ([r*per_round, (r+1)*per_round)) and streams only its active (non-resident,
+    // non-skip) layers, so e.g. 36 layers with layer_chunks=4 is 4 rounds of 9 layer
+    // indices each, loading 9 minus the window's skipped layers per round. 0 keeps
+    // the old all-loaded-to-DRAM behavior (no offload at all).
+    const int n_rounds  = cparams.layer_chunks;
+    const int n_layer   = model.hparams.n_layer();
+    const int per_round = n_rounds > 0 ? (n_layer + n_rounds - 1) / n_rounds : 0;
+
+    const bool mmap_weights   = model.supports_mmap_weight_offload();
+    const bool repack_weights = model.supports_repack_chunk_residency();
+
+    // protected set: resident layers take priority; otherwise protect the
+    // layers skipped by the current ConFLayer graph.
+    const bool has_resident = std::any_of(
+            cparams.resident_layers.begin(),
+            cparams.resident_layers.end(),
+            [](bool b) { return b; });
+    const bool has_skip = std::any_of(
+            cparams.layer_skip.begin(),
+            cparams.layer_skip.end(),
+            [](bool b) { return b; });
+
+    const std::vector<bool> & protect =
+            has_resident ? cparams.resident_layers : cparams.layer_skip;
+
+    // REPACK residency is the existing full-graph/prefill path. Once a
+    // ConFLayer skip/resident mask is active, decode follows zhenyu's
+    // protect-aware mmap streaming path instead.
+    const bool repack_allowed =
+            repack_weights && !has_resident && !has_skip;
+
+    // Active layers are the layers computed by the current graph that
+    // actually need to stream. Resident layers remain in RAM and skipped
+    // layers are not computed by the ConFLayer draft graph.
+    std::vector<int> active;
+    if (n_rounds > 0 &&
+            n_layer > 0 &&
+            (mmap_weights || repack_allowed)) {
+        active.reserve(n_layer);
+        for (int il = 0; il < n_layer; ++il) {
+            if (has_resident &&
+                    il < (int) cparams.resident_layers.size() &&
+                    cparams.resident_layers[il]) {
+                continue;
+            }
+            if (has_skip &&
+                    il < (int) cparams.layer_skip.size() &&
+                    cparams.layer_skip[il]) {
+                continue;
+            }
+            active.push_back(il);
+        }
+    }
+
+    if (active.empty()) {
+        ggml_backend_sched_set_eval_callback(
+                sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        return;
+    }
+
+    if (!lc_offload) {
+        lc_offload = std::make_unique<llama_layer_chunk_offload>();
+    }
+    auto * d = lc_offload.get();
+    d->setup_count++;
+    d->active_setup_count++;
+
+    d->model            = &model;
+    d->layers_per_chunk = per_round;
+    d->layer_skip       = protect;
+    d->prefetch_depth   = 1;
+    d->evict_advice     = llama_layer_chunk_evict_advice();
+
+    d->mmap_residency   = mmap_weights;
+    d->repack_residency = repack_allowed;
+    d->repack_failed    = false;
+
+    d->last_boundary_cb_exit_us = 0;
+    {
+        const char * pf = getenv("LLAMA_LAYER_CHUNKS_PREFETCH");
+        if (pf) {
+            int v = atoi(pf);
+            if (v >= 0 && v <= 8) d->prefetch_depth = v;
+        }
+    }
+
+    // rounds partition the layer-index space; each round streams its active layers. A
+    // window whose layers are all resident/skipped is empty and contributes no chunk,
+    // so n_chunks may be < n_rounds. round_first[c] = the first active layer of chunk c
+    // (used below to resolve the boundary node / hidden state entering the chunk).
+    std::vector<int> round_first;
+    round_first.reserve(n_rounds);
+    d->ranges.clear();
+    for (int r = 0; r < n_rounds; ++r) {
+        const int wlo = r * per_round;
+        const int whi = std::min((r + 1) * per_round, n_layer);
+        auto it = std::lower_bound(active.begin(), active.end(), wlo);
+        if (it == active.end() || *it >= whi) {
+            continue; // empty round: no active layer in this window
+        }
+        round_first.push_back(*it);
+        d->ranges.emplace_back(wlo, whi);
+    }
+    const int n_chunks  = (int) round_first.size();
+    const int n_active  = (int) active.size();
+    d->boundaries.assign(n_chunks, nullptr);
+    d->user_cb       = cparams.cb_eval;
+    d->user_cb_ud    = cparams.cb_eval_user_data;
+
+    auto * res = gf_res_prev.get();
+    auto * gf  = res->get_gf();
+
+    // boundary[c] = the first node whose src is the hidden state entering chunk c
+    // (= t_layer_inp[round_first[c]]); that node is chunk c's first compute.
+    // round_first[c] is always an active layer, so boundaries always resolve.
+    int n_found = 0;
+    for (int c = 1; c < n_chunks; ++c) {
+        ggml_tensor * h_in = res->get_layer_inp(round_first[c]);
+        if (!h_in) {
+            continue;
+        }
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            bool hit = false;
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (node->src[j] == h_in) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) {
+                d->boundaries[c] = node;
+                n_found++;
+                break;
+            }
+        }
+    }
+
+    ggml_backend_sched_set_eval_callback(sched.get(), llama_eval_cb_layer_chunk_offload, d);
+    d->last_boundaries_found    = n_found;
+    d->last_boundaries_expected = n_chunks - 1;
+
+    LLAMA_LOG_INFO(
+            "%s: layer-chunk offload active: "
+            "rounds=%d per_round=%d chunks=%d active=%d "
+            "boundaries=%d/%d mmap=%d repack=%d\n",
+            __func__,
+            n_rounds,
+            per_round,
+            n_chunks,
+            n_active,
+            n_found,
+            n_chunks - 1,
+            d->mmap_residency ? 1 : 0,
+            d->repack_residency ? 1 : 0);
 }
 
 int llama_context::encode(const llama_batch & batch_inp) {
@@ -1372,7 +2312,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
     const int64_t n_vocab = model.vocab.n_tokens();
 
     // note: during encode, we always pass the full sequence starting from pos = 0
-    if (!balloc->init(batch_inp, model.vocab, nullptr, n_embd, cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max, true)) {
+    if (!balloc->init(batch_inp, model.vocab, nullptr, n_embd, cparams.n_seq_max, true)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -1660,6 +2600,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+    if (stream_ring && stream_consumer < 0) return -1;
     // MTP hook batches carry both token (next-token id) and embd (h_nextn row),
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
@@ -1684,7 +2625,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const bool output_all   = cparams.embeddings;
     const bool has_samplers = !sampling.samplers.empty();
 
-    const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
+    const uint32_t n_seq_max = cparams.n_seq_max;
 
     // TODO: avoid this workaround in the future
     if (has_samplers && batch_inp.logits) {
@@ -1822,7 +2763,183 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
         ggml_status status;
 
+        // ---- Physical REPACK chunk residency ----
+        //
+        // The previous forward leaves the last logical chunks resident in
+        // the two parity slots. Before building/executing the next forward,
+        // restore chunk 0 and chunk 1. The boundary callback then streams
+        // chunk 2..N-1 synchronously into the slot whose previous user has
+        // already completed.
+        if (model.supports_repack_chunk_residency()) {
+            const int repack_N = cparams.layer_chunks;
+            const int repack_layers = (int) model.hparams.n_layer();
+
+            if (repack_N <= 0 ||
+                    repack_layers <= 0 ||
+                    repack_layers % repack_N != 0) {
+                LLAMA_LOG_ERROR(
+                        "%s: invalid REPACK chunk configuration: chunks=%d layers=%d\n",
+                        __func__,
+                        repack_N,
+                        repack_layers);
+                return -3;
+            }
+
+            // Previous callback-driven graph execution is synchronous at
+            // each boundary, but explicitly synchronize all scheduler
+            // backends here before replacing the slots at a new forward.
+            ggml_backend_sched_synchronize(sched.get());
+            const bool single_slot = model.repack_single_slot_mode();
+
+            if (!model.repack_load_chunk(0)) {
+                LLAMA_LOG_ERROR(
+                        "%s: failed to restore REPACK chunk 0\n",
+                        __func__);
+                return -3;
+            }
+
+            if (!single_slot && repack_N > 1 && !model.repack_load_chunk(1)) {
+                LLAMA_LOG_ERROR(
+                        "%s: failed to restore REPACK chunk 1\n",
+                        __func__);
+                return -3;
+            }
+
+            // Chunks 0/1 occupy the two physical parity slots.
+            //
+            // Step 1 may safely pre-read chunk2 into host DRAM now because it
+            // does not modify slot0.
+            //
+            // Step 2 must NOT set/repack chunk2 yet: chunk0 is about to use
+            // slot0.  Step-2 chunk2 is scheduled at the boundary entering
+            // chunk1, after chunk0 has completed and slot0 is free.
+            if (!single_slot && repack_N > 2) {
+                if (model.repack_async_backend_set_enabled()) {
+                    LLAMA_LOG_INFO(
+                            "REPACK_ASYNC_STEP2_ARMED: "
+                            "chunks=%d first_async_chunk=2\n",
+                            repack_N);
+                } else if (!model.repack_prefetch_chunk_async(2)) {
+                    LLAMA_LOG_WARN(
+                            "%s: failed to schedule initial async REPACK "
+                            "prefetch for chunk 2; falling back to sync read\n",
+                            __func__);
+                }
+            }
+
+            LLAMA_LOG_INFO(
+                    "REPACK_FORWARD_READY: chunks=%d mode=%s resident=[0,%d] ahead=%d\n",
+                    repack_N,
+                    single_slot ? "single_slot" : "dual_slot",
+                    single_slot ? 0 : (repack_N > 1 ? 1 : 0),
+                    single_slot ? 0 : 1);
+        }
+
+        // ---- Layer-chunk weight management ----
+        // layer_chunks is the number of rounds used to stream the model.
+        // The mmap paging path is independent from the physical two-slot
+        // REPACK residency used by the prefill/full-graph path.
+        const int n_rounds =
+                model.supports_mmap_weight_offload()
+                    ? cparams.layer_chunks
+                    : 0;
+
+        const int total_layers = (int) model.hparams.n_layer();
+        const int per_round =
+                n_rounds > 0
+                    ? (total_layers + n_rounds - 1) / n_rounds
+                    : 0;
+
+        // protected set: resident (never evict) if set, else the graph's skip set
+        // "set" means any true entry: a cleared mask is a size-n_layer all-false vector,
+        // so .empty() is not a valid test.
+        const bool has_resident = std::any_of(cparams.resident_layers.begin(), cparams.resident_layers.end(),
+                                              [](bool b) { return b; });
+        const bool has_skip     = std::any_of(cparams.layer_skip.begin(), cparams.layer_skip.end(),
+                                              [](bool b) { return b; });
+        const std::vector<bool> & protect = has_resident ? cparams.resident_layers : cparams.layer_skip;
+
+        // per-decode eviction mask: keep the resident set AND the skipped layers, evict
+        // exactly the streamed active layers. When both masks are set the skipped layers
+        // were already dropped once and are never re-faulted by the skip graph, so re-walking
+        // their PTEs every 1-token decode is pure overhead (this is what made partial
+        // residency slower than it needed to be).
+        std::vector<bool> evict_protect;
+        if (has_resident && has_skip) {
+            evict_protect.resize(total_layers, false);
+            for (int il = 0; il < total_layers; ++il) {
+                evict_protect[il] = (il < (int) cparams.resident_layers.size() && cparams.resident_layers[il])
+                                 || (il < (int) cparams.layer_skip.size()     && cparams.layer_skip[il]);
+            }
+        }
+        const std::vector<bool> & evict_protect_ref = has_resident && has_skip ? evict_protect : protect;
+
+        // stream set: layers the current graph computes that are not resident. Resident
+        // layers stay in RAM; skipped layers are not computed (layer_skip is cleared during
+        // full-model optimizations, so the stream then covers the non-resident layers).
+        std::vector<int> active;
+        if (n_rounds > 0 && total_layers > 0) {
+            active.reserve(total_layers);
+            for (int il = 0; il < total_layers; ++il) {
+                if (has_resident && il < (int) cparams.resident_layers.size() && cparams.resident_layers[il]) continue;
+                if (has_skip     && il < (int) cparams.layer_skip.size()     && cparams.layer_skip[il])     continue;
+                active.push_back(il);
+            }
+        }
+        if (n_rounds > 0 && !active.empty() && !stream_ring) {
+            // Phase 1: evict the stream set (everything but the resident layers). With
+            // MADV_PAGEOUT:
+            // - file-backed (mmap) pages are evicted, reloaded on demand
+            // - anonymous pages fail gracefully (ENOMEM if no swap), data intact
+            // With LLAMA_LAYER_CHUNKS_ADVICE=cold -> MADV_COLD (stays resident). Cold
+            // skips the evict: hinting the whole model twice per 1-token decode just
+            // walks ~1M PTEs (~500ms/token on phone) for no RSS benefit.
+            if (llama_layer_chunk_evict_advice() != MADV_COLD) {
+                if (!has_resident) {
+                    model.madvise_all_weights(llama_layer_chunk_evict_advice());
+                } else {
+                    model.madvise_layer_weights(0, total_layers, llama_layer_chunk_evict_advice(), evict_protect_ref);
+                }
+            }
+
+            // Optional idle sleep: allows benchmarks to measure RSS with
+            // weights evicted. Set LLAMA_LAYER_CHUNKS_IDLE_MS env var.
+            {
+                const char * idle_ms_str = getenv("LLAMA_LAYER_CHUNKS_IDLE_MS");
+                int idle_ms = idle_ms_str ? atoi(idle_ms_str) : 0;
+                if (idle_ms > 0) {
+                    LLAMA_LOG_INFO("%s: sleeping %d ms for idle RSS measurement\n",
+                                   __func__, idle_ms);
+                    usleep(idle_ms * 1000);
+                }
+            }
+
+            // Phase 2: pre-fault only the first non-empty round's window (the window
+            // that owns active[0]). Remaining rounds fault in on-demand during the
+            // forward pass, helped by the eval callback's WILLNEED prefetch of the
+            // upcoming chunk; the kernel's readahead covers the rest. Rounded out to
+            // the full window so skipped/resident neighbors are hinted the same way.
+            const int w0 = (active[0] / per_round) * per_round;
+            const int w1 = std::min(w0 + per_round, total_layers);
+            model.madvise_layer_weights(w0, w1, MADV_WILLNEED, protect);
+        }
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        // After forward pass: evict the stream set again so that between
+        // ubatches the model footprint is minimized (resident layers stay).
+        // Skipped on the 1-token decode path: the next token's pre-decode evict
+        // re-runs the same full pass, so the post-decode pass is pure overhead
+        // (a full-weight PTE walk per token). Kept for multi-token ubatches
+        // (prefill), where it bounds the footprint between ubatches.
+        // MADV_COLD keeps pages resident; skip the pass there (see pre-decode).
+        if (n_rounds > 0 && !active.empty() && !stream_ring && ubatch.n_tokens > 1 && llama_layer_chunk_evict_advice() != MADV_COLD) {
+            if (!has_resident) {
+                model.madvise_all_weights(llama_layer_chunk_evict_advice());
+            } else {
+                model.madvise_layer_weights(0, total_layers, llama_layer_chunk_evict_advice(), cparams.resident_layers);
+            }
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -1980,6 +3097,25 @@ int llama_context::decode(const llama_batch & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    // Cluster-based KV cache: sequence-aware initialization happens in
+    // llama_kv_cache_cluster_context once the active sequence cohort has
+    // reached decode. Update clusters only after that gate is complete.
+    {
+        auto * cluster_mem = dynamic_cast<llama_kv_cache_cluster *>(memory.get());
+        if (cluster_mem && cparams.cluster_attn && cluster_mem->is_prefill_done()) {
+            cluster_mem->inc_step();
+            if (cluster_mem->steps_since_update() >= (uint32_t)cparams.cluster_update_interval) {
+                cluster_mem->cluster_update_from_cache();
+                cluster_mem->maybe_evict();
+                cluster_mem->reset_step_counter();
+            }
+            if (cluster_mem->steps_since_update() == 0 &&
+                (cluster_mem->get_last_cell_idx() % 128) < 4) {
+                cluster_mem->print_stats();
+            }
+        }
+    }
 
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
     n_outputs = n_outputs_all;
@@ -2385,28 +3521,42 @@ llm_graph_params llama_context::graph_params(
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const {
-    return {
-        /*.arch        =*/ model.arch,
-        /*.hparams     =*/ model.hparams,
-        /*.cparams     =*/ cparams,
-        /*.ubatch      =*/ ubatch,
-        /*.gtype       =*/ gtype,
-        /*.sched       =*/ sched.get(),
-        /*.backend_cpu =*/ backend_cpu,
-        /*.cvec        =*/ cvec.get(),
-        /*.loras       =*/ loras.get(),
-        /*.mctx        =*/ mctx,
-        /*.cross       =*/ &cross,
-        /*.samplers    =*/ sampling.samplers,
-        /*.n_outputs   =*/ n_outputs,
-        /*.cb          =*/ graph_get_cb(),
-        /*.res         =*/ res,
-    };
+    llm_graph_params gparams;
+    gparams.arch        = model.arch;
+    gparams.hparams     = model.hparams;
+    gparams.cparams     = cparams;
+    gparams.ubatch      = ubatch;
+    gparams.gtype       = gtype;
+    gparams.sched       = sched.get();
+    gparams.backend_cpu = backend_cpu;
+    gparams.cvec        = cvec.get();
+    gparams.loras       = loras.get();
+    gparams.mctx        = mctx;
+    gparams.cross       = &cross;
+    gparams.samplers    = sampling.samplers;
+    gparams.n_outputs   = n_outputs;
+    gparams.cb          = graph_get_cb();
+    gparams.res         = res;
+    gparams.il_start    = 0;
+    gparams.il_end      = -1;
+    gparams.input_hidden_state  = nullptr;
+    gparams.output_hidden_state = nullptr;
+    gparams.layer_skip  = cparams.layer_skip;
+    gparams.capture_attn = capture_intermediate ? &cap_attn : nullptr;
+    gparams.capture_ffn  = capture_intermediate ? &cap_ffn  : nullptr;
+    return gparams;
 }
 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
-                   bool   batched) {
+                int32_t   tokens) {
+    const bool batched = tokens > 1;
+    const bool gated_cpu_decode = stream_ring && cparams.layer_chunks > 0 && backend_cpu != nullptr;
+    struct metadata_guard {
+        bool enabled;
+        ~metadata_guard() { if (enabled) ggml_cpu_rag_graph_metadata(nullptr, 0); }
+    } metadata{gated_cpu_decode};
+    if (gated_cpu_decode) ggml_cpu_rag_graph_metadata(this, tokens);
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
@@ -2421,6 +3571,28 @@ ggml_status llama_context::graph_compute(
     // set the number of threads for all the backends
     for (const auto & set_n_threads_fn : set_n_threads_fns) {
         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+    }
+
+    // Explicit CPU device selection can create a model CPU backend as well as
+    // the fallback backend_cpu. The scheduler may execute either one.
+    // Override only this context's CPU instances, never its non-CPU backends.
+    struct cpu_thread_restore {
+        std::vector<ggml_backend_t> backends;
+        int threads = 0;
+        ~cpu_thread_restore() {
+            for (auto * backend : backends) ggml_backend_cpu_set_n_threads(backend, threads);
+        }
+    } restore;
+    const int verify_threads = gated_cpu_decode && batched ? ggml_cpu_rag_verify_threads(this) : 0;
+    if (verify_threads && verify_threads != n_threads) {
+        restore.threads = n_threads;
+        restore.backends.reserve(backends.size());
+        for (const auto & backend : backends) {
+            if (ggml_backend_is_cpu(backend.get())) {
+                restore.backends.push_back(backend.get());
+                ggml_backend_cpu_set_n_threads(backend.get(), verify_threads);
+            }
+        }
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
@@ -2439,6 +3611,15 @@ llm_graph_cb llama_context::graph_get_cb() const {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
             ggml_set_name(cur, name);
+        }
+
+        // ConfLayers intermediate capture: record the raw pre-residual outputs
+        if (capture_intermediate && il >= 0 && il < LLAMA_MAX_LAYERS) {
+            if (strcmp(name, "attn_out") == 0) {
+                cap_attn[il] = cur;
+            } else if (strcmp(name, "ffn_out") == 0) {
+                cap_ffn[il] = cur;
+            }
         }
 
         // norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
@@ -3297,7 +4478,7 @@ void llama_context::opt_epoch_iter(
             batch.logits  [pos_batch]    = true;
         }
 
-        if (!balloc->init(batch, model.vocab, nullptr, model.hparams.n_embd_inp(), cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max, true)) {
+        if (!balloc->init(batch, model.vocab, nullptr, model.hparams.n_embd_inp(), cparams.n_seq_max, true)) {
             LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
             return;
         }
@@ -3465,6 +4646,15 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.cluster_attn                =*/ false,
+        /*.cluster_k                   =*/ 4,
+        /*.cluster_var_threshold        =*/ 0.5f,
+        /*.max_resident_clusters       =*/ 8,
+        /*.cluster_update_interval      =*/ 1,
+        /*.cluster_topk_tokens          =*/ 2048,
+        /*.cluster_max_prefetch         =*/ 4,
+        /*.cluster_score_select         =*/ true,
+        /*.layer_chunks                 =*/ 0,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -3633,6 +4823,95 @@ void llama_set_embeddings(llama_context * ctx, bool embeddings) {
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
     ctx->set_causal_attn(causal_attn);
+}
+
+void llama_set_layer_skip(llama_context * ctx, const int32_t * layer_ids, int32_t n_layer_ids) {
+    if (ctx == nullptr) {
+        return;
+    }
+
+    std::vector<int32_t> ids;
+    if (layer_ids != nullptr && n_layer_ids > 0) {
+        ids.assign(layer_ids, layer_ids + n_layer_ids);
+    }
+
+    ctx->set_layer_skip(ids);
+}
+
+void llama_set_resident_layers(llama_context * ctx, const int32_t * layer_ids, int32_t n_layer_ids) {
+    llama_set_resident_layers_ex(ctx, layer_ids, n_layer_ids, true);
+}
+
+void llama_set_resident_layers_ex(llama_context * ctx, const int32_t * layer_ids, int32_t n_layer_ids, bool prefault_stream) {
+    if (ctx == nullptr) {
+        return;
+    }
+
+    std::vector<int32_t> ids;
+    if (layer_ids != nullptr && n_layer_ids > 0) {
+        ids.assign(layer_ids, layer_ids + n_layer_ids);
+    }
+
+    ctx->set_resident_layers(ids, prefault_stream);
+}
+
+void llama_set_cluster_full_attn(llama_context * ctx, bool force) {
+    if (ctx == nullptr) {
+        return;
+    }
+    auto * cluster = dynamic_cast<llama_kv_cache_cluster *>(ctx->get_memory());
+    if (cluster != nullptr) {
+        cluster->set_force_full_attn(force);
+    }
+}
+
+void llama_set_intermediate_capture(llama_context * ctx, bool enable) {
+    if (ctx == nullptr) {
+        return;
+    }
+
+    ctx->set_intermediate_capture(enable);
+}
+
+int32_t llama_get_intermediate_output(llama_context * ctx, const char * name, int32_t il, float * data, int32_t max_rows) {
+    if (ctx == nullptr) {
+        return 0;
+    }
+
+    return ctx->get_intermediate_output(name, il, data, max_rows);
+}
+
+int32_t llama_context::get_intermediate_output(const char * name, int32_t il, float * data, int32_t max_rows) {
+    if (name == nullptr || data == nullptr || il < 0) {
+        return 0;
+    }
+
+    synchronize();
+
+    ggml_tensor * t;
+    if (strcmp(name, "attn_out") == 0) {
+        t = il < (int32_t) cap_attn.size() ? cap_attn[il] : nullptr;
+    } else if (strcmp(name, "ffn_out") == 0) {
+        t = il < (int32_t) cap_ffn.size() ? cap_ffn[il] : nullptr;
+    } else {
+        return 0;
+    }
+    if (t == nullptr) {
+        return 0; // layer was skipped during the capture decode, or not captured
+    }
+
+    const int64_t n_rows = t->ne[1];
+    const int64_t n_embd = t->ne[0];
+    const int32_t n_copy = (int32_t) std::min<int64_t>(n_rows, max_rows);
+
+    ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+    if (backend == nullptr) {
+        return 0;
+    }
+
+    ggml_backend_tensor_get_async(backend, t, data, 0, n_copy*n_embd*sizeof(float));
+    ggml_backend_synchronize(backend);
+    return n_copy;
 }
 
 void llama_set_warmup(llama_context * ctx, bool warmup) {
@@ -4002,6 +5281,26 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     return ctx->state_seq_set_data(seq_id, src, size, flags);
 }
 
+bool llama_kv_cache_cluster_rebuild_after_restore(
+        llama_context * ctx,
+        llama_seq_id dest_seq_id) {
+    if (ctx == nullptr) {
+        LLAMA_LOG_ERROR("%s: null context\n", __func__);
+        return false;
+    }
+
+    ctx->synchronize();
+    auto * cluster_mem = dynamic_cast<llama_kv_cache_cluster *>(ctx->get_memory());
+    if (cluster_mem == nullptr) {
+        LLAMA_LOG_INFO(
+                "%s: cluster attention disabled; rebuild skipped for seq=%d\n",
+                __func__, (int) dest_seq_id);
+        return true;
+    }
+
+    return cluster_mem->rebuild_after_restore(dest_seq_id);
+}
+
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {
     ctx->synchronize();
 
@@ -4120,7 +5419,58 @@ void llama_opt_epoch(
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
 }
+namespace {
+struct llama_context_backend_memory_visit {
+    llama_memory_region_callback callback;
+    void * userdata;
+    llama_memory_region_kind kind;
+};
+
+void llama_context_backend_memory_visit_cb(void * userdata, void * base, size_t size, ggml_backend_buffer_type_t buft) {
+    auto * visit = static_cast<llama_context_backend_memory_visit *>(userdata);
+    visit->callback(visit->userdata, base, size, visit->kind, buft);
+}
+}
+
+void llama_context_visit_memory_regions(const struct llama_context * ctx, llama_memory_region_callback callback, void * userdata) {
+    if (ctx == nullptr || callback == nullptr) {
+        return;
+    }
+
+    llama_context_backend_memory_visit visit{callback, userdata, LLAMA_MEMORY_REGION_KV};
+    if (ctx->memory) {
+        const auto * kv_cache = dynamic_cast<const llama_kv_cache *>(ctx->memory.get());
+        if (kv_cache != nullptr) {
+            for (const auto & [kv_ctx, buf] : kv_cache->ctxs_bufs) {
+                (void) kv_ctx;
+                ggml_backend_buffer_visit(buf.get(), llama_context_backend_memory_visit_cb, &visit);
+            }
+        }
+    }
+
+    visit.kind = LLAMA_MEMORY_REGION_RUNTIME;
+    if (ctx->buf_output) {
+        ggml_backend_buffer_visit(ctx->buf_output.get(), llama_context_backend_memory_visit_cb, &visit);
+    }
+    if (ctx->sched) {
+        const int n_backends = ggml_backend_sched_get_n_backends(ctx->sched.get());
+        for (int i = 0; i < n_backends; ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(ctx->sched.get(), i);
+            const int n_buffers = ggml_backend_sched_get_buffer_count(ctx->sched.get(), backend);
+            for (int j = 0; j < n_buffers; ++j) {
+                ggml_backend_buffer_t buffer = ggml_backend_sched_get_buffer(ctx->sched.get(), backend, j);
+                ggml_backend_buffer_visit(buffer, llama_context_backend_memory_visit_cb, &visit);
+            }
+        }
+    }
+}
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+void llama_get_stream_stats(const llama_context * ctx, llama_stream_stats * out) {
+    if (!out) return;
+    *out = {};
+    if (ctx && ctx->get_model().get_stream()) ctx->get_model().get_stream()->get_stats(out);
 }

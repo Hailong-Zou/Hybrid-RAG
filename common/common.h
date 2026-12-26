@@ -177,6 +177,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_NGRAM_TRIE,    // prompt-local longest-prefix n-gram Trie
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 
@@ -368,6 +369,15 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+struct common_params_speculative_ngram_trie {
+    uint32_t size_n        = 13;
+    uint32_t prefix_length = 3;
+    uint32_t min_prefix    = 1;
+    uint32_t lookup_window = 4;
+    int32_t  n_max         = 3;
+    llama_token eos_token  = LLAMA_TOKEN_NULL;
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -380,6 +390,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+    common_params_speculative_ngram_trie  ngram_trie;
 
     bool has_dft() const {
         return !draft.mparams.empty();
@@ -571,8 +582,30 @@ struct common_params {
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
 
+    // cluster-based KV cache attention + offloading
+    bool  cluster_attn            = false;
+    int   cluster_k               = 4;
+    float cluster_var_threshold   = 0.5f;
+    int   max_resident_clusters   = 8;
+    int   cluster_update_interval = 1;
+    int   cluster_topk_tokens     = 2048;
+    int   cluster_max_prefetch    = 4;
+    bool  cluster_score_select    = true;
+
+    // layer-by-layer weight offloading
+    int   layer_chunks            = 0;
+
+    // ConfLayers pure-skip Generation Decode.
+    // Independent from layer_chunks so baseline/layer-only modes are unchanged
+    // unless ConfLayers is explicitly enabled.
+    bool  conflayer               = false;
+    int   conflayer_max_skip_layers = 10;
+    bool  conflayer_ngram_spec      = false;
+
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool use_mmap          = true;  // enable mmap to use filesystem cache
+    bool stream_weights = false;
+    bool no_mmap_prefetch  = false; // avoid eagerly prefaulting the complete mmap
     bool use_direct_io     = false; // read from disk without buffering
     bool use_mlock         = false; // use mlock to keep model in memory
     bool verbose_prompt    = false; // print prompt tokens before generation
@@ -665,6 +698,9 @@ struct common_params {
     bool endpoint_slots   = true;
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
+
+    // Load a dedicated CPU-only model instance for Generation Decode.
+    bool generation_decode_cpu = false;
 
     // enable built-in tools
     std::vector<std::string> server_tools;

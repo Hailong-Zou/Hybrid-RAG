@@ -7,6 +7,7 @@
 #include "ngram-cache.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
+#include "ngram-trie.h"
 #include "sampling.h"
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
@@ -38,7 +39,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",     COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",   COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",   COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"ngram-trie",    COMMON_SPECULATIVE_TYPE_NGRAM_TRIE}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -134,6 +136,7 @@ using common_speculative_draft_params_vec = std::vector<common_speculative_draft
 // in a subclass of common_speculative_impl
 struct common_speculative_impl {
     const common_speculative_type type;
+    const std::string name;
 
     uint32_t n_seq;
 
@@ -155,7 +158,8 @@ struct common_speculative_impl {
     int64_t t_draft_us  = 0; // total time spent in generating drafts in this implementation in microseconds.
     int64_t t_accept_us = 0; // total time spent in accumulation of this implementation in microseconds.
 
-    common_speculative_impl(common_speculative_type type, uint32_t n_seq) : type(type), n_seq(n_seq) {}
+    common_speculative_impl(common_speculative_type type, uint32_t n_seq, std::string name = {})
+        : type(type), name(std::move(name)), n_seq(n_seq) {}
 
     virtual ~common_speculative_impl() = default;
 
@@ -164,6 +168,15 @@ struct common_speculative_impl {
     virtual bool process(const llama_batch & batch) = 0;
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+
+    virtual void draft_tree(
+            llama_seq_id /*seq_id*/,
+            const common_speculative_tree_draft_params & /*params*/,
+            common_speculative_tree_draft & /*result*/) {}
+
+    virtual bool get_ngram_trie_draft_info(
+            llama_seq_id /*seq_id*/,
+            common_speculative_ngram_trie_draft_info & /*result*/) const { return false; }
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
@@ -176,6 +189,68 @@ struct common_speculative_impl {
 
     // true if this implementation requires the target context to extract pre-norm embeddings
     virtual bool need_embd_nextn() const { return false; }
+};
+
+static std::string common_speculative_impl_name(const common_speculative_impl & impl) {
+    return impl.name.empty() ? common_speculative_type_to_str(impl.type) : impl.name;
+}
+
+struct common_speculative_impl_external : public common_speculative_impl {
+    common_speculative_external callbacks;
+
+    common_speculative_impl_external(common_speculative_external callbacks, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NONE, n_seq, callbacks.name)
+        , callbacks(std::move(callbacks)) {
+        if (!this->callbacks.draft && !this->callbacks.draft_tree) {
+            throw std::invalid_argument("external speculative implementation requires a draft callback");
+        }
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        if (callbacks.begin) {
+            callbacks.begin(seq_id, prompt);
+        }
+    }
+
+    bool process(const llama_batch & batch) override {
+        return callbacks.process ? callbacks.process(batch) : true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        if (!callbacks.draft) {
+            return;
+        }
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (dp.drafting) {
+                callbacks.draft(seq_id, dp, *dp.result);
+            }
+        }
+    }
+
+    void draft_tree(
+            llama_seq_id seq_id,
+            const common_speculative_tree_draft_params & params,
+            common_speculative_tree_draft & result) override {
+        if (callbacks.draft_tree) {
+            callbacks.draft_tree(seq_id, params, result);
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (callbacks.accept) {
+            callbacks.accept(seq_id, n_accepted, is_other);
+        }
+    }
+
+    bool need_embd() const override {
+        return callbacks.need_embd;
+    }
+
+    bool need_embd_nextn() const override {
+        return callbacks.need_embd_nextn;
+    }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -2077,6 +2152,180 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+struct common_speculative_impl_ngram_trie : public common_speculative_impl {
+    common_params_speculative_ngram_trie params;
+    std::vector<common_ngram_trie> tries;
+    std::vector<bool> ready;
+    std::vector<bool> linear_draft_logged;
+    std::vector<bool> tree_draft_logged;
+    std::vector<common_speculative_ngram_trie_draft_info> linear_draft_info;
+
+    common_speculative_impl_ngram_trie(
+            const common_params_speculative & params,
+            uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_TRIE, n_seq)
+        , params(params.ngram_trie) {
+        if (this->params.size_n == 0 ||
+                this->params.prefix_length == 0 ||
+                this->params.prefix_length >= this->params.size_n ||
+                this->params.min_prefix == 0 ||
+                this->params.min_prefix > this->params.prefix_length ||
+                this->params.lookup_window == 0) {
+            throw std::invalid_argument("invalid ngram-trie speculative configuration");
+        }
+
+        tries.reserve(n_seq);
+        for (uint32_t i = 0; i < n_seq; ++i) {
+            tries.emplace_back(
+                    this->params.size_n,
+                    this->params.prefix_length,
+                    this->params.lookup_window);
+        }
+        ready.assign(n_seq, false);
+        linear_draft_logged.assign(n_seq, false);
+        tree_draft_logged.assign(n_seq, false);
+        linear_draft_info.resize(n_seq);
+
+        SPC_TRC("adding speculative implementation 'ngram-trie': n=%u prefix=%u min_prefix=%u lookup_window=%u\n",
+                this->params.size_n,
+                this->params.prefix_length,
+                this->params.min_prefix,
+                this->params.lookup_window);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        if (seq_id < 0 || seq_id >= static_cast<llama_seq_id>(n_seq)) {
+            throw std::out_of_range("ngram-trie sequence id is out of range");
+        }
+
+        ready[seq_id] = tries[seq_id].build(prompt, params.eos_token);
+        linear_draft_logged[seq_id] = false;
+        tree_draft_logged[seq_id] = false;
+        linear_draft_info[seq_id] = {};
+        if (!ready[seq_id]) {
+            throw std::runtime_error("failed to build prompt-local ngram-trie");
+        }
+
+        SPC_INF("backend=ngram-trie phase=begin seq=%d prompt_tokens=%zu entries=%zu nodes=%zu\n",
+                seq_id,
+                prompt.size(),
+                tries[seq_id].entry_count(),
+                tries[seq_id].node_count());
+    }
+
+    bool process(const llama_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < static_cast<llama_seq_id>(n_seq); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            linear_draft_info[seq_id] = {};
+            if (!dp.drafting || !ready[seq_id] || dp.prompt == nullptr || dp.result == nullptr) {
+                continue;
+            }
+
+            auto & result = *dp.result;
+            const auto lookup = tries[seq_id].lookup(*dp.prompt, dp.id_last);
+
+            auto & info = linear_draft_info[seq_id];
+            info.matched_prefix_length = lookup.matched_prefix_length;
+            info.suffix_count = lookup.suffixes.size();
+
+            if (lookup.matched_prefix_length < params.min_prefix) {
+                continue;
+            }
+
+            const common_ngram_trie_suffix * selected = nullptr;
+            for (const auto & suffix : lookup.suffixes) {
+                if (!suffix.tokens.empty() && suffix.frequency > 0) {
+                    selected = &suffix;
+                    break;
+                }
+            }
+
+            if (selected == nullptr) {
+                continue;
+            }
+
+            info.selected_frequency = selected->frequency;
+
+            size_t n_max = selected->tokens.size();
+            if (dp.n_max >= 0) {
+                n_max = std::min(n_max, static_cast<size_t>(dp.n_max));
+            }
+
+            result.reserve(n_max);
+            for (const llama_token token : selected->tokens) {
+                if (result.size() >= n_max ||
+                        token == LLAMA_TOKEN_NULL ||
+                        token == params.eos_token) {
+                    break;
+                }
+                result.push_back(token);
+            }
+
+            if (!result.empty() && !linear_draft_logged[seq_id]) {
+                linear_draft_logged[seq_id] = true;
+                SPC_INF("backend=ngram-trie phase=linear-draft seq=%d matched_prefix=%u suffixes=%zu frequency=%u tokens=%zu\n",
+                        seq_id,
+                        info.matched_prefix_length,
+                        info.suffix_count,
+                        info.selected_frequency,
+                        result.size());
+            }
+        }
+    }
+
+    bool get_ngram_trie_draft_info(
+            llama_seq_id seq_id,
+            common_speculative_ngram_trie_draft_info & result) const override {
+        if (seq_id < 0 || seq_id >= static_cast<llama_seq_id>(n_seq)) {
+            return false;
+        }
+
+        result = linear_draft_info[seq_id];
+        return true;
+    }
+
+    void draft_tree(
+            llama_seq_id seq_id,
+            const common_speculative_tree_draft_params & draft_params,
+            common_speculative_tree_draft & result) override {
+        if (seq_id < 0 ||
+                seq_id >= static_cast<llama_seq_id>(n_seq) ||
+                !ready[seq_id]) {
+            result.clear();
+            return;
+        }
+
+        tries[seq_id].draft_tree(
+                draft_params,
+                params.min_prefix,
+                params.eos_token,
+                result);
+
+        if (result.hit() && !tree_draft_logged[seq_id]) {
+            tree_draft_logged[seq_id] = true;
+            SPC_INF("backend=ngram-trie phase=tree-draft seq=%d matched_prefix=%u retained_paths=%zu nodes=%zu\n",
+                    seq_id,
+                    result.matched_prefix_length,
+                    result.retained_path_count,
+                    result.nodes.size());
+        }
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+        // Prompt-local Trie is immutable during one request.
+    }
+
+    bool need_embd() const override {
+        return false;
+    }
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -2150,6 +2399,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:   return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_TRIE:    return "ngram-trie";
         default:                                    return "unknown";
     }
 }
@@ -2214,6 +2464,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_TRIE:
+                n_max = std::max(n_max, std::max(0, spec->ngram_trie.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -2350,9 +2603,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_ngram_map_k   = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K));
         bool has_ngram_map_k4v = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V));
         bool has_ngram_mod     = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
+        bool has_ngram_trie    = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_TRIE));
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 10);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 11);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -2372,6 +2626,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
         if (has_ngram_cache) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE, params));
+        }
+        if (has_ngram_trie) {
+            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_NGRAM_TRIE, params));
         }
         if (has_draft_simple) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE, params));
@@ -2452,6 +2709,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(std::make_unique<common_speculative_impl_ngram_cache>(state));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_NGRAM_TRIE: {
+                impls.push_back(
+                        std::make_unique<common_speculative_impl_ngram_trie>(
+                            config.params,
+                            n_seq));
+                break;
+            }
             default:
                 break;
         }
@@ -2467,6 +2731,150 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls     = */ std::move(impls),
         /* .impl_last = */ std::vector<common_speculative_impl *>(n_seq, nullptr)
     };
+
+    return result;
+}
+
+common_speculative * common_speculative_init_external(
+        common_speculative_external callbacks,
+        uint32_t n_seq) {
+    if (n_seq == 0) {
+        throw std::invalid_argument("external speculative implementation requires at least one sequence");
+    }
+
+    std::vector<std::unique_ptr<common_speculative_impl>> impls;
+    impls.push_back(std::make_unique<common_speculative_impl_external>(std::move(callbacks), n_seq));
+
+    return new common_speculative {
+        /* .dparams   = */ common_speculative_draft_params_vec(n_seq),
+        /* .impls     = */ std::move(impls),
+        /* .impl_last = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+    };
+}
+
+bool common_speculative_draft_tree(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        const common_speculative_tree_draft_params & params,
+        common_speculative_tree_draft & result) {
+    result.clear();
+
+    if (spec == nullptr ||
+            seq_id < 0 ||
+            seq_id >= (llama_seq_id) spec->impl_last.size() ||
+            params.n_paths <= 0 ||
+            params.n_max <= 0 ||
+            params.prompt == nullptr ||
+            params.id_last == LLAMA_TOKEN_NULL) {
+        return false;
+    }
+
+    for (auto & impl : spec->impls) {
+        {
+            common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+            impl->draft_tree(seq_id, params, result);
+            impl->n_call_draft++;
+        }
+
+        if (!result.hit()) {
+            result.clear();
+            continue;
+        }
+
+        spec->impl_last[seq_id] = impl.get();
+        impl->n_gen_drafts++;
+        impl->n_gen_tokens += result.speculative_node_count();
+
+        return true;
+    }
+
+    return false;
+}
+
+common_speculative_tree_accept_result common_speculative_sample_and_accept_tree(
+        common_sampler * sampler,
+        llama_context * ctx,
+        const common_speculative_tree_draft & tree,
+        const std::vector<int32_t> & node_to_batch_row) {
+    if (sampler == nullptr ||
+            ctx == nullptr ||
+            tree.nodes.empty() ||
+            node_to_batch_row.size() != tree.nodes.size()) {
+        throw std::invalid_argument("invalid native speculative tree verification input");
+    }
+
+    const llama_vocab * vocab =
+            llama_model_get_vocab(
+                    llama_get_model(ctx));
+
+    if (vocab == nullptr) {
+        throw std::runtime_error("native speculative tree verification has no vocabulary");
+    }
+
+    common_speculative_tree_accept_result result;
+    result.tokens.reserve(tree.nodes.size());
+    result.accepted_nodes.reserve(tree.nodes.size() - 1);
+
+    int32_t current_node = 0;
+
+    while (true) {
+        if (current_node < 0 ||
+                static_cast<size_t>(current_node) >= tree.nodes.size()) {
+            throw std::runtime_error("native speculative tree reached an invalid node");
+        }
+
+        const int32_t batch_row =
+                node_to_batch_row[current_node];
+
+        if (batch_row < 0) {
+            throw std::runtime_error("native speculative tree node has no verification row");
+        }
+
+        const llama_token sampled =
+                common_sampler_sample(
+                        sampler,
+                        ctx,
+                        batch_row);
+
+        common_sampler_accept(
+                sampler,
+                sampled,
+                true);
+
+        result.tokens.push_back(sampled);
+
+        if (llama_vocab_is_eog(vocab, sampled)) {
+            break;
+        }
+
+        int32_t matched_child = -1;
+
+        for (const int32_t child :
+                tree.nodes[current_node].children) {
+            if (child <= 0 ||
+                    static_cast<size_t>(child) >= tree.nodes.size() ||
+                    tree.nodes[child].parent != current_node) {
+                throw std::runtime_error("native speculative tree contains an invalid child");
+            }
+
+            if (tree.nodes[child].token == sampled) {
+                matched_child = child;
+                break;
+            }
+        }
+
+        if (matched_child < 0) {
+            break;
+        }
+
+        result.accepted_nodes.push_back(matched_child);
+        result.last_accepted_node = matched_child;
+        current_node = matched_child;
+
+        if (result.accepted_nodes.size() >= tree.nodes.size()) {
+            throw std::runtime_error("native speculative tree contains a cycle");
+        }
+    }
 
     return result;
 }
@@ -2542,6 +2950,23 @@ bool common_speculative_need_embd_nextn(common_speculative * spec) {
     return false;
 }
 
+bool common_speculative_get_ngram_trie_draft_info(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        common_speculative_ngram_trie_draft_info & result) {
+    if (spec == nullptr || seq_id < 0 || seq_id >= static_cast<llama_seq_id>(spec->dparams.size())) {
+        return false;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (impl->get_ngram_trie_draft_info(seq_id, result)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
         return;
@@ -2592,7 +3017,7 @@ void common_speculative_draft(common_speculative * spec) {
 
                 if (!result.empty()) {
                     SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
-                            common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
+                            common_speculative_impl_name(*impl).c_str(), dp.prompt->size(),
                             impl.get()->n_call_draft, result.size());
 
                     // remember which implementation was used
@@ -2716,7 +3141,7 @@ void common_speculative_print_stats(const common_speculative * spec) {
         }
 
         SPC_TRC("statistics %16s: #calls(b,g,a) = %4zu %6zu %6zu, #gen drafts = %6zu, #acc drafts = %5zu, #gen tokens = %6zu, #acc tokens = %5zu%s%s\n",
-                common_speculative_type_to_str(impl->type).c_str(),
+                common_speculative_impl_name(*impl).c_str(),
                 impl->n_call_begin, impl->n_call_draft, impl->n_call_accept,
                 impl->n_gen_drafts,
                 impl->n_acc_drafts,

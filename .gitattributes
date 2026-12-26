@@ -1,0 +1,2 @@
+tools/server/server-context.cpp text eol=lf
+tests/run-agentic-unit.sh text eol=lf

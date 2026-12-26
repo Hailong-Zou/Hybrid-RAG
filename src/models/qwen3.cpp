@@ -60,6 +60,7 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
     ggml_tensor * inpL;
 
     inpL = build_inp_embd(model.tok_embd);
+    if (params.input_hidden_state) inpL = params.input_hidden_state;
 
     // inp_pos - contains the positions
     ggml_tensor * inp_pos = build_inp_pos();
@@ -68,8 +69,13 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = n_layer_start(); il < n_layer_end(); ++il) {
         res->t_layer_inp[il] = inpL;
+
+        // self-speculative (ConfLayers) skip: bypass the layer entirely, residual passes through
+        if (n_layer_skip(il)) {
+            continue;
+        }
 
         ggml_tensor * inpSA = inpL;
 
@@ -110,6 +116,7 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
             cur = build_attn(inp_attn,
                     model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
+            cb(cur, "attn_out", il);
         }
         if (il == n_layer - 1 && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);

@@ -22,6 +22,7 @@
 int server_queue::post(server_task && task, bool front) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     GGML_ASSERT(task.id != -1);
+    if (quiescing && task.type != SERVER_TASK_TYPE_NEXT_RESPONSE) return task.id;
     // if this is cancel task make sure to clean up pending tasks
     if (task.type == SERVER_TASK_TYPE_CANCEL) {
         cleanup_pending_task(task.id_target);
@@ -45,6 +46,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
             task.id = id++;
         }
         // if this is cancel task make sure to clean up pending tasks
+        if (quiescing && task.type != SERVER_TASK_TYPE_NEXT_RESPONSE) continue;
         if (task.type == SERVER_TASK_TYPE_CANCEL) {
             cleanup_pending_task(task.id_target);
         }
@@ -63,6 +65,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
 void server_queue::defer(server_task && task) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     QUE_DBG("defer task, id = %d\n", task.id);
+    if (quiescing) return;
     queue_tasks_deferred.push_back(std::move(task));
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -101,7 +104,7 @@ void server_queue::pop_deferred_task(int id_slot) {
 
 void server_queue::wait_until_no_sleep() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
-    if (!sleeping) {
+    if (!sleeping || quiescing) {
         return;
     } else {
         if (!req_stop_sleeping) {
@@ -111,9 +114,18 @@ void server_queue::wait_until_no_sleep() {
         }
         QUE_DBG("%s", "waiting until no sleep\n");
         condition_tasks.wait(lock, [&]{
-            return !sleeping;
+            return !sleeping || quiescing;
         });
     }
+}
+
+void server_queue::quiesce() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    quiescing = true;
+    queue_tasks.clear();
+    queue_tasks_deferred.clear();
+    req_stop_sleeping = true;
+    condition_tasks.notify_all();
 }
 
 void server_queue::terminate() {
@@ -266,13 +278,20 @@ void server_response::remove_waiting_task_ids(const std::unordered_set<int> & id
 server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_tasks) {
     while (true) {
         std::unique_lock<std::mutex> lock(mutex_results);
+        if (!shutdown_message.empty()) {
+            auto error = std::make_unique<server_task_result_error>();
+            error->id = *id_tasks.begin();
+            error->err_msg = shutdown_message;
+            return error;
+        }
         condition_results.wait(lock, [&]{
             if (!running) {
                 RES_DBG("%s : queue result stop\n", "recv");
                 std::terminate(); // we cannot return here since the caller is HTTP code
             }
-            return !queue_results.empty();
+            return !queue_results.empty() || !shutdown_message.empty();
         });
+        if (!shutdown_message.empty()) continue;
 
         for (size_t i = 0; i < queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
@@ -289,6 +308,12 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
 server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout) {
     while (true) {
         std::unique_lock<std::mutex> lock(mutex_results);
+        if (!shutdown_message.empty()) {
+            auto error = std::make_unique<server_task_result_error>();
+            error->id = *id_tasks.begin();
+            error->err_msg = shutdown_message;
+            return error;
+        }
 
         for (int i = 0; i < (int) queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
@@ -339,6 +364,13 @@ void server_response::broadcast(server_task_result_ptr && result) {
         res_copy->id = id_task; // override id with target task id
         queue_results.emplace_back(std::move(res_copy));
     }
+    condition_results.notify_all();
+}
+
+void server_response::quiesce(const std::string & message) {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    shutdown_message = message;
+    queue_results.clear();
     condition_results.notify_all();
 }
 

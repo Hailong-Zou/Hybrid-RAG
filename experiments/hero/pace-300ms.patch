@@ -1,0 +1,17 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4525,4 +4525,14 @@
+                 batch_view = batch.get_view(off, n_tokens);
++                if (n_tokens > 1) {
++                    using clk = std::chrono::steady_clock;
++                    static thread_local clk::time_point previous;
++                    const auto before = clk::now();
++                    if (previous.time_since_epoch().count() != 0)
++                        std::this_thread::sleep_until(previous + std::chrono::milliseconds(300));
++                    previous = clk::now();
++                    fprintf(stderr, "COLD_PREFILL_PACE tokens=%d wait_us=%lld\n", int(n_tokens),
++                      (long long)std::chrono::duration_cast<std::chrono::microseconds>(previous-before).count());
++                }
+                 pipeline_trace("PRODUCER_DECODE_CALL_BEGIN", -1, -1, ctx_tgt, pipeline_batch_id);
+                 bool ok = decode(n_batch, off, batch_view);
+                 pipeline_trace("PRODUCER_DECODE_CALL_END", -1, -1, ctx_tgt, pipeline_batch_id);

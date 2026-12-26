@@ -127,6 +127,14 @@ std::vector<std::string> rag_split_sub_queries(
         return sub_queries;
     }
 
+    std::string lower = expanded;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char ch) { return std::tolower(ch); });
+    if (lower.find("<think>") != std::string::npos ||
+        lower.find("(subquery") != std::string::npos ||
+        lower.find("answer:") != std::string::npos) {
+        return sub_queries;
+    }
     const std::string normalized =
             rag_replace_fullwidth_semicolon(expanded);
 
@@ -282,16 +290,11 @@ std::vector<std::string> rag_split_sub_queries(
 std::string build_query_expansion_prompt(
         const std::string & query) {
     return
-            "You are a query rewriter for a retrieval system. "
-            "Given the user's query, generate three different sub-queries. "
-            "Each sub-query should focus on a distinct aspect or phrasing "
-            "of the original query. "
-            "Return the three sub-queries on a single line, separated by "
-            "semicolon(;). "
-            "Do NOT use numbers. "
-            "Do NOT answer the query. "
-            "Query: " + query + "\n"
-            "Your output:";
+            "Generate exactly three short search questions about different "
+            "aspects of the following question. Each question must preserve "
+            "the original intent. Do not repeat the original question. "
+            "Write one question per line and nothing else.\n" +
+            query;
 }
 
 std::vector<std::string> rag_split_document(

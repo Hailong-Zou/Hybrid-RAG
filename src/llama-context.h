@@ -39,6 +39,9 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+struct llama_layer_chunk_offload;
+struct llama_layer_ring_offload;
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -117,6 +120,10 @@ struct llama_context {
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
+    void set_layer_skip(const std::vector<int32_t> & skip_layers);
+    void set_resident_layers(const std::vector<int32_t> & resident_layers, bool prefault_stream = true);
+    void set_intermediate_capture(bool value);
+    int32_t get_intermediate_output(const char * name, int32_t il, float * data, int32_t max_rows);
     void set_warmup(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -245,7 +252,7 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, int32_t tokens);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -254,6 +261,7 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
+    friend void llama_context_visit_memory_regions(const struct llama_context * ctx, llama_memory_region_callback callback, void * userdata);
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -265,6 +273,13 @@ private:
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
+
+    // per-chunk weight offload via the scheduler eval callback:
+    // the graph is computed in layer-chunk groups and each finished chunk's weights
+    // are madvise(PAGEOUT)'d as soon as its nodes complete (see llama-context.cpp)
+    void setup_layer_chunk_offload();
+    void setup_layer_ring_stream();
+    static bool eval_cb_layer_ring(ggml_tensor *, bool, void *);
 
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
@@ -345,6 +360,13 @@ private:
 
     bool sched_need_reserve = true;
 
+    // ConfLayers intermediate capture: raw pre-residual attention/FFN output per layer,
+    // recorded by the graph callback during a capture-enabled decode. Reset on enable.
+    // mutable: recorded from the const graph callback (graph_get_cb).
+    bool capture_intermediate = false;
+    mutable std::vector<ggml_tensor *> cap_attn; // [il] raw attn output tensor (may be null)
+    mutable std::vector<ggml_tensor *> cap_ffn;  // [il] raw ffn output tensor (may be null)
+
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
@@ -367,12 +389,17 @@ private:
     llm_graph_result_ptr gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
+    std::unique_ptr<llama_layer_chunk_offload> lc_offload;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
+    bool stream_ring = false;
+    int32_t stream_consumer = -1; // ring consumer id, or -1 when this context has none
+    std::unique_ptr<llama_layer_ring_offload> ring_offload;
     bool has_evaluated_once = false;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE

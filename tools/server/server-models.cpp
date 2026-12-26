@@ -1,9 +1,14 @@
+#include "generation-d1-scope.h"
+#include "generation-prepack-child-env.h"
 #include "server-common.h"
 #include "http.h"
 #include "server-models.h"
 #include "server-context.h"
 #include "server-stream.h"
 #include "server-rag.h"
+#include "server-rag-executors.h"
+#include "server-agentic-rag.h"
+#include "rag-scheduler.h"
 
 #include "build-info.h"
 #include "preset.h"
@@ -41,6 +46,12 @@ extern char **environ;
 #endif
 
 #define DEFAULT_STOP_TIMEOUT 10 // seconds
+
+static int64_t server_models_steady_time_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+}
 
 #define CMD_ROUTER_TO_CHILD_EXIT  "cmd_router_to_child:exit"
 #define CMD_CHILD_TO_ROUTER_STATE "cmd_child_to_router:state:" // followed by json string
@@ -712,6 +723,27 @@ std::optional<server_model_meta> server_models::get_meta(const std::string & nam
     return std::nullopt;
 }
 
+std::optional<server_models::model_load_timing_snapshot>
+server_models::get_model_load_timing_snapshot(const std::string & name) {
+    const auto meta = get_meta(name);
+    if (!meta.has_value()) {
+        return std::nullopt;
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto it = mapping.find(meta->name);
+    if (it == mapping.end()) {
+        return std::nullopt;
+    }
+    const auto & instance = it->second;
+    return model_load_timing_snapshot{
+            instance.meta.status,
+            instance.load_generation,
+            instance.last_load_started_at_ms,
+            instance.last_load_duration_ms,
+            instance.last_ready_at_ms,
+    };
+}
+
 // helper to convert vector<string> to char **
 // pointers are only valid as long as the original vector is valid
 static std::vector<char *> to_char_ptr_array(const std::vector<std::string> & vec) {
@@ -811,6 +843,13 @@ void server_models::load(const std::string & name, const load_options & opts) {
             throw std::runtime_error("model limit reached, try again later");
         }
     }
+    const int64_t load_started_at_ms = server_models_steady_time_ms();
+    SRV_INF(
+            "MODEL_LOAD_BEGIN model=%s weight_bytes=unavailable "
+            "backend_buffer_bytes=unavailable kv_bytes=unavailable "
+            "runtime_bytes=unavailable\n",
+            meta.name.c_str());
+
 
     // prepare new instance info
     instance_t inst;
@@ -819,6 +858,13 @@ void server_models::load(const std::string & name, const load_options & opts) {
     inst.meta.status      = SERVER_MODEL_STATUS_LOADING;
     inst.meta.loaded_info = json{};
     inst.meta.last_used   = ggml_time_ms();
+    inst.load_started_at_ms = load_started_at_ms;
+    inst.last_load_started_at_ms = load_started_at_ms;
+    if (const auto previous = mapping.find(meta.name); previous != mapping.end()) {
+        inst.load_generation = previous->second.load_generation;
+        inst.last_load_duration_ms = previous->second.last_load_duration_ms;
+        inst.last_ready_at_ms = previous->second.last_ready_at_ms;
+    }
 
     if (inst.meta.port <= 0) {
         throw std::runtime_error("failed to get a port number");
@@ -833,6 +879,24 @@ void server_models::load(const std::string & name, const load_options & opts) {
         std::vector<std::string> child_args = inst.meta.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
         child_env.push_back("LLAMA_SERVER_ROUTER_PORT=" + std::to_string(base_params.port));
+        std::string prepack_chunks, prepack_device, prepack_decode;
+        inst.meta.preset.get_option("LLAMA_ARG_LAYER_CHUNKS", prepack_chunks);
+        inst.meta.preset.get_option("LLAMA_ARG_DEVICE", prepack_device);
+        inst.meta.preset.get_option("LLAMA_ARG_GENERATION_DECODE_CPU", prepack_decode);
+        d1_route(child_env, inst.meta.name, prepack_chunks, prepack_device, prepack_decode,
+                d1_flag(std::getenv("LLAMA_D1_CONF")), d1_flag(std::getenv("LLAMA_D1_TREE")),
+                d1_flag(std::getenv("LLAMA_D1_RING")));
+
+        if (agentic_prepack_child_env(child_env, inst.meta.name, prepack_chunks,
+                prepack_device, prepack_decode,
+                std::getenv("LLAMA_AGENTIC_GEN_PREPACK_LOAD_DIR"),
+                std::getenv("LLAMA_AGENTIC_GEN_PREPACK_DUMP_DIR"))) {
+            SRV_INF("GENERATION_PREPACK_CHILD_SCOPE model=%s chunks=%s device=%s load=%d dump=%d\n",
+                inst.meta.name.c_str(), prepack_chunks.c_str(), prepack_device.c_str(),
+                std::getenv("LLAMA_AGENTIC_GEN_PREPACK_LOAD_DIR") != nullptr,
+                std::getenv("LLAMA_AGENTIC_GEN_PREPACK_DUMP_DIR") != nullptr);
+        }
+
 
         if (opts.mode == SERVER_CHILD_MODE_DOWNLOAD) {
             inst.meta.status = SERVER_MODEL_STATUS_DOWNLOADING;
@@ -1007,6 +1071,49 @@ void server_models::unload(const std::string & name) {
     }
 }
 
+bool server_models::unload_and_wait(const std::string & name) {
+    const auto meta = get_meta(name);
+    if (!meta.has_value()) {
+        throw std::runtime_error("model name=" + name + " is not found");
+    }
+
+    const std::string canonical_name = meta->name;
+    if (!meta->is_running()) {
+        return false;
+    }
+
+    SRV_INF(
+            "MODEL_UNLOAD_BEGIN model=%s weight_bytes=unavailable "
+            "backend_buffer_bytes=unavailable kv_bytes=unavailable "
+            "runtime_bytes=unavailable\n",
+            canonical_name.c_str());
+
+    unload(canonical_name);
+    wait(canonical_name, [](const server_model_meta & current) {
+        return current.status == SERVER_MODEL_STATUS_UNLOADED;
+    });
+
+    const auto final_meta = get_meta(canonical_name);
+    const int exit_code = final_meta.has_value()
+            ? final_meta->exit_code
+            : 0;
+
+    SRV_INF(
+            "MODEL_UNLOAD_END model=%s status=unloaded exit_code=%d "
+            "weight_bytes=unavailable backend_buffer_bytes=unavailable "
+            "kv_bytes=unavailable runtime_bytes=unavailable\n",
+            canonical_name.c_str(),
+            exit_code);
+
+    if (exit_code != 0) {
+        throw std::runtime_error(
+                "model name=" + canonical_name +
+                " exited with status " + std::to_string(exit_code));
+    }
+
+    return true;
+}
+
 void server_models::unload_all() {
     std::vector<std::thread> to_join;
     {
@@ -1036,7 +1143,20 @@ void server_models::update_status(const std::string & name, const update_status_
     std::unique_lock<std::mutex> lk(mutex);
     auto it = mapping.find(name);
     if (it != mapping.end()) {
-        auto & meta = it->second.meta;
+        auto & instance = it->second;
+        auto & meta = instance.meta;
+        const auto previous_status = meta.status;
+        if (args.status == SERVER_MODEL_STATUS_LOADED) {
+            const int64_t ready_at_ms = server_models_steady_time_ms();
+            instance.last_ready_at_ms = ready_at_ms;
+            if (previous_status == SERVER_MODEL_STATUS_LOADING &&
+                instance.load_started_at_ms > 0) {
+                instance.last_load_duration_ms =
+                        std::max<int64_t>(0, ready_at_ms - instance.load_started_at_ms);
+                instance.load_generation++;
+                instance.load_started_at_ms = 0;
+            }
+        }
         meta.status      = args.status;
         meta.exit_code   = args.exit_code;
         if (!args.loaded_info.is_null()) {
@@ -1185,9 +1305,11 @@ bool server_models::ensure_model_ready(const std::string & name) {
     if (meta->is_ready()) {
         return false; // ready for taking requests
     }
+
     if (meta->status == SERVER_MODEL_STATUS_SLEEPING) {
         return false; // child is sleeping but still running; new request will wake it up
     }
+
     if (meta->status == SERVER_MODEL_STATUS_UNLOADED) {
         SRV_INF("model name=%s is not loaded, loading...\n", name.c_str());
         load(name);
@@ -1584,6 +1706,7 @@ void server_models::handle_child_state(const std::string & name, const std::stri
             } break;
         case SERVER_STATE_READY:
             {
+                const auto before = get_meta(name);
                 update_status(name, {
                     SERVER_MODEL_STATUS_LOADED,
                     0,
@@ -1591,6 +1714,19 @@ void server_models::handle_child_state(const std::string & name, const std::stri
                     payload.size() > 0 ? payload : nullptr,
                     {}, // reset progress info
                 });
+                if (before.has_value() &&
+                    before->status == SERVER_MODEL_STATUS_LOADING) {
+                    const auto timing = get_model_load_timing_snapshot(name);
+                    SRV_INF(
+                            "MODEL_LOAD_END model=%s status=loaded "
+                            "duration_ms=%lld load_generation=%llu "
+                            "weight_bytes=unavailable "
+                            "backend_buffer_bytes=unavailable "
+                            "kv_bytes=unavailable runtime_bytes=unavailable\n",
+                            before->name.c_str(),
+                            static_cast<long long>(timing.has_value() ? timing->last_load_duration_ms : 0),
+                            static_cast<unsigned long long>(timing.has_value() ? timing->load_generation : 0));
+                }
             } break;
         case SERVER_STATE_SLEEPING:
             {
@@ -1917,7 +2053,1191 @@ void server_models_routes::init_routes() {
         this->post_rag = [this](const server_http_req & req) {
         auto res = std::make_unique<server_http_res>();
 
+        const auto total_start_ms = ggml_time_ms();
+        RagStageMetrics stage_metrics;
+
+        const auto elapsed_ms = [](const auto start_ms) -> std::size_t {
+            const auto end_ms = ggml_time_ms();
+            return end_ms > start_ms
+                    ? static_cast<std::size_t>(end_ms - start_ms)
+                    : 0;
+        };
+
         const json body = json::parse(req.body);
+        if (body.value("workflow", std::string()) == "planner_agentic") {
+            try {
+                res_ok(res, run_agentic_server(models, body, req.should_stop));
+            } catch (const std::invalid_argument & error) {
+                res_err(res, format_error_response(error.what(), ERROR_TYPE_INVALID_REQUEST));
+            } catch (const json::exception & error) {
+                res_err(res, format_error_response(error.what(), ERROR_TYPE_INVALID_REQUEST));
+            } catch (const std::exception & error) {
+                res_err(res, format_error_response(error.what(), ERROR_TYPE_SERVER));
+            }
+            return res;
+        }
+        if (body.contains("workflow") && body["workflow"] != "legacy") {
+            res_err(res, format_error_response("Unknown RAG workflow", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        const auto parse_schedule_policy =
+                [](const std::string & mode)
+                        -> std::optional<RagSchedulePolicy> {
+            if (mode == "sequential") {
+                return RagSchedulePolicy::Sequential;
+            }
+
+            if (mode == "carrier_baseline") {
+                return RagSchedulePolicy::CarrierBaseline;
+            }
+
+            if (mode == "hetero_parallel") {
+                return RagSchedulePolicy::HeteroParallel;
+            }
+
+            if (mode == "npu_cpu_cs") {
+                return RagSchedulePolicy::NpuCpuCriticalScore;
+            }
+
+            return std::nullopt;
+        };
+
+        const auto critical_score_for_task =
+                [](RagTaskType type) -> double {
+            constexpr double kProfile4kIndexingMs = 5086.0;
+            constexpr double kProfile4kQueryExpandMs = 1115.0;
+            constexpr double kProfile4kQueryEmbeddingTotalMs = 1242.0;
+            constexpr double kProfile4kRetrievalBranchCount = 3.0;
+            constexpr double kProfile4kQueryEmbeddingNodeMs =
+                    kProfile4kQueryEmbeddingTotalMs /
+                    kProfile4kRetrievalBranchCount;
+            constexpr double kProfile4kSearchingMs = 16.0;
+            constexpr double kProfile4kRerankingMs = 4401.0;
+            constexpr double kProfile4kGenerationMs = 26973.0;
+            constexpr double kProfile4kGenerationPrefillMs = 2283.0;
+            constexpr double kProfile4kGenerationDecodeMs = 26179.0;
+
+            constexpr double kScoreCandidateMerge = 1.0;
+            constexpr double kScoreGenerationDecode =
+                    kProfile4kGenerationDecodeMs;
+            constexpr double kScoreGenerationPrefill =
+                    kProfile4kGenerationPrefillMs +
+                    kScoreGenerationDecode;
+            constexpr double kScoreGeneration =
+                    kProfile4kGenerationMs;
+            constexpr double kScoreReranking =
+                    kProfile4kRerankingMs +
+                    kScoreGenerationPrefill;
+            constexpr double kScoreSearching =
+                    kProfile4kSearchingMs +
+                    kScoreReranking;
+            constexpr double kScoreQueryEmbedding =
+                    kProfile4kQueryEmbeddingNodeMs +
+                    kScoreSearching;
+            constexpr double kScoreQueryExpansion =
+                    kProfile4kQueryExpandMs +
+                    kProfile4kQueryEmbeddingTotalMs +
+                    kScoreSearching;
+            constexpr double kScoreDocumentEmbedding =
+                    kProfile4kIndexingMs +
+                    kScoreSearching;
+
+            switch (type) {
+                case RagTaskType::DocumentEmbedding:
+                    return kScoreDocumentEmbedding;
+                case RagTaskType::QueryExpansion:
+                    return kScoreQueryExpansion;
+                case RagTaskType::QueryEmbedding:
+                    return kScoreQueryEmbedding;
+                case RagTaskType::VectorSearch:
+                    return kScoreSearching;
+                case RagTaskType::RetrievalMerge:
+                    return kScoreReranking;
+                case RagTaskType::Reranking:
+                    return kScoreReranking;
+                case RagTaskType::Generation:
+                    return kScoreGeneration;
+                case RagTaskType::GenerationPrefill:
+                    return kScoreGenerationPrefill;
+                case RagTaskType::GenerationDecode:
+                    return kScoreGenerationDecode;
+                case RagTaskType::CandidateMerge:
+                    return kScoreCandidateMerge;
+                case RagTaskType::Finalize:
+                    return 0.0;
+            }
+
+            return 0.0;
+        };
+
+        const std::string requested_mode =
+                json_value(
+                        body,
+                        "mode",
+                        std::string("sequential"));
+
+        const std::optional<RagSchedulePolicy>
+                schedule_policy =
+                        parse_schedule_policy(
+                                requested_mode);
+
+        if (!schedule_policy.has_value()) {
+            res_err(
+                    res,
+                    format_error_response(
+                            "unsupported RAG mode '" +
+                            requested_mode +
+                            "'; supported modes: "
+                            "sequential, carrier_baseline, "
+                            "hetero_parallel, npu_cpu_cs",
+                            ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        {
+            auto runtime =
+                    std::make_shared<RagRequestRuntime>();
+
+            runtime->request_id =
+                    static_cast<std::uint64_t>(
+                            ggml_time_us());
+
+            runtime->request.mode =
+                    requested_mode;
+
+            runtime->request.doc =
+                    json_value(
+                            body,
+                            "doc",
+                            std::string());
+
+            runtime->request.query =
+                    json_value(
+                            body,
+                            "query",
+                            std::string());
+
+            runtime->request.generation_model =
+                    json_value(
+                            body,
+                            "generation_model",
+                            std::string());
+
+            runtime->request.embedding_model =
+                    json_value(
+                            body,
+                            "embedding_model",
+                            std::string());
+
+            runtime->request.rerank_model =
+                    json_value(
+                            body,
+                            "rerank_model",
+                            std::string());
+
+            runtime->request.expansion_model =
+                    json_value(
+                            body,
+                            "expansion_model",
+                            std::string());
+
+            runtime->request.enable_query_expansion =
+                    json_value(
+                            body,
+                            "enable_query_expansion",
+                            false);
+
+            const char * stage_residency_env =
+                    std::getenv("LLAMA_RAG_STAGE_MODEL_RESIDENCY");
+            const bool stage_residency_default =
+                    stage_residency_env != nullptr &&
+                    std::strcmp(stage_residency_env, "1") == 0;
+
+            runtime->request.stage_model_residency =
+                    json_value(
+                            body,
+                            "stage_model_residency",
+                            stage_residency_default);
+
+            runtime->request.max_expanded_queries =
+                    json_value(
+                            body,
+                            "max_expanded_queries",
+                            std::size_t(3));
+
+            runtime->request.top_k =
+                    json_value(
+                            body,
+                            "top_k",
+                            std::size_t(20));
+
+            runtime->request.top_n =
+                    json_value(
+                            body,
+                            "top_n",
+                            std::size_t(5));
+
+            runtime->request.max_tokens =
+                    json_value(
+                            body,
+                            "max_tokens",
+                            std::size_t(64));
+
+            runtime->request.generation_decode_steps =
+                    json_value(body, "generation_decode_steps", runtime->request.max_tokens);
+            runtime->request.generation_subquery_decode_steps =
+                    json_value(body, "generation_subquery_decode_steps", runtime->request.max_tokens);
+            if (runtime->request.generation_decode_steps == 0 ||
+                    runtime->request.generation_subquery_decode_steps == 0) {
+                throw std::invalid_argument("Generation token budgets must be positive");
+            }
+
+            runtime->request.generation_candidate_repeats =
+                    json_value(
+                            body,
+                            "generation_candidate_repeats",
+                            std::size_t(1));
+
+            runtime->request.temperature =
+                    json_value(
+                            body,
+                            "temperature",
+                            0.1F);
+
+            runtime->request.seed =
+                    json_value(
+                            body,
+                            "seed",
+                            std::uint32_t(1234));
+
+            runtime->request.generation_prefill_backend =
+                    json_value(
+                            body,
+                            "generation_prefill_backend",
+                            std::string("npu"));
+
+            runtime->request.generation_decode_backend =
+                    json_value(
+                            body,
+                            "generation_decode_backend",
+                            std::string("cpu"));
+
+            const RagRequest & rag_request =
+                    runtime->request;
+
+            if (rag_request.doc.empty() ||
+                rag_request.query.empty() ||
+                rag_request.generation_model.empty() ||
+                rag_request.embedding_model.empty()) {
+                res_err(
+                        res,
+                        format_error_response(
+                                "doc, query, generation_model "
+                                "and embedding_model are required",
+                                ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+
+            if (rag_request.max_expanded_queries == 0 ||
+                rag_request.top_k == 0 ||
+                rag_request.top_n == 0 ||
+                rag_request.max_tokens == 0 ||
+                rag_request.generation_candidate_repeats == 0 ||
+                rag_request.generation_candidate_repeats > 8) {
+                res_err(
+                        res,
+                        format_error_response(
+                                "max_expanded_queries, top_k, "
+                                "top_n, max_tokens and "
+                                "generation_candidate_repeats must "
+                                "be greater than zero; "
+                                "generation_candidate_repeats must "
+                                "not exceed 8",
+                                ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+
+            RagScheduler scheduler;
+
+            const RagTaskType executor_types[] = {
+                RagTaskType::DocumentEmbedding,
+                RagTaskType::QueryExpansion,
+                RagTaskType::QueryEmbedding,
+                RagTaskType::VectorSearch,
+                RagTaskType::RetrievalMerge,
+                RagTaskType::Reranking,
+                RagTaskType::Generation,
+                RagTaskType::GenerationPrefill,
+                RagTaskType::GenerationDecode,
+                RagTaskType::CandidateMerge,
+                RagTaskType::Finalize,
+            };
+
+            std::vector<
+                    std::unique_ptr<RagServerExecutor>>
+                    executors;
+
+            executors.reserve(
+                    sizeof(executor_types) /
+                    sizeof(executor_types[0]));
+
+            for (const RagTaskType type :
+                 executor_types) {
+                executors.emplace_back(
+                        new RagServerExecutor(
+                                &models,
+                                type));
+
+                scheduler.register_executor(
+                        type,
+                        RagBackend::CPU,
+                        executors.back().get());
+            }
+
+            // ----------------------------------------------------------
+            // Phase A:
+            // DocumentEmbedding and QueryExpansion have no dependency
+            // and are therefore dispatched concurrently.
+            // ----------------------------------------------------------
+
+            RagExecutionPlan phase_a;
+            phase_a.request_id =
+                    static_cast<int>(
+                            runtime->request_id &
+                            0x7fffffffU);
+            phase_a.policy =
+                    *schedule_policy;
+            phase_a.runtime = runtime.get();
+
+            phase_a.add_node(
+                    0,
+                    RagTaskType::DocumentEmbedding,
+                    RagBackend::CPU);
+
+            phase_a.add_node(
+                    1,
+                    RagTaskType::QueryExpansion,
+                    RagBackend::CPU);
+
+            // The memory-baseline mode intentionally trades preparation
+            // latency for a single-model working set.
+            if (runtime->request.stage_model_residency) {
+                phase_a.add_dependency(0, 1);
+            }
+
+            for (auto & node : phase_a.nodes) {
+                node.critical_score =
+                        critical_score_for_task(node.type);
+            }
+
+            if (!scheduler.run(phase_a)) {
+                const std::string error =
+                        runtime->error.empty()
+                                ? "RAG preparation phase failed"
+                                : runtime->error;
+
+                res_err(
+                        res,
+                        format_error_response(
+                                error,
+                                ERROR_TYPE_SERVER));
+                return res;
+            }
+
+            if (runtime->expanded_queries.empty()) {
+                res_err(
+                        res,
+                        format_error_response(
+                                "query expansion produced no "
+                                "queries",
+                                ERROR_TYPE_SERVER));
+                return res;
+            }
+
+            runtime->query_branches.clear();
+            runtime->query_branches.resize(
+                    runtime->expanded_queries.size());
+
+            for (std::size_t index = 0;
+                 index <
+                         runtime->query_branches.size();
+                 ++index) {
+                runtime->query_branches[index]
+                        .query_index = index;
+
+                runtime->query_branches[index]
+                        .query =
+                        runtime->expanded_queries[index];
+            }
+
+            std::size_t generation_candidate_count = 1;
+
+            if (runtime->query_expansion_used) {
+                generation_candidate_count +=
+                        runtime->expanded_queries.size() *
+                        runtime->request
+                                .generation_candidate_repeats;
+            }
+
+            runtime->generation_candidates.clear();
+            runtime->generation_candidates.resize(
+                    generation_candidate_count);
+
+            // Fixed-size, profiling-only counters for concurrent branches.
+            runtime->profile_branch_query_bytes.assign(runtime->query_branches.size(), 0);
+            runtime->profile_branch_embedding_bytes.assign(runtime->query_branches.size(), 0);
+            runtime->profile_branch_retrieval_bytes.assign(runtime->query_branches.size(), 0);
+            runtime->profile_candidate_prompt_bytes.assign(generation_candidate_count, 0);
+            runtime->profile_candidate_state_bytes.assign(generation_candidate_count, 0);
+
+            runtime->selected_generation_candidate_index =
+                    RAG_INVALID_INDEX;
+
+            // ----------------------------------------------------------
+            // Phase B:
+            // Each expanded query gets an independent
+            // QueryEmbedding -> VectorSearch branch.
+            // RetrievalMerge waits for every branch.
+            // ----------------------------------------------------------
+
+            RagExecutionPlan phase_b;
+            phase_b.request_id =
+                    phase_a.request_id;
+            phase_b.policy =
+                    *schedule_policy;
+            phase_b.runtime = runtime.get();
+
+            constexpr int branch_base_id = 100;
+            constexpr int merge_id = 100000;
+            constexpr int rerank_id = 100001;
+            constexpr int generation_base_id = 190000;
+            constexpr int generation_prefill_base_id = 200000;
+            constexpr int generation_decode_base_id = 210000;
+            constexpr int candidate_merge_id = 300000;
+            constexpr int finalize_id = 300001;
+
+            for (std::size_t query_index = 0;
+                 query_index <
+                         runtime->expanded_queries.size();
+                 ++query_index) {
+                const int embedding_id =
+                        branch_base_id +
+                        static_cast<int>(
+                                query_index * 2);
+
+                const int search_id =
+                        embedding_id + 1;
+
+                phase_b.add_node(
+                        embedding_id,
+                        RagTaskType::QueryEmbedding,
+                        RagBackend::CPU);
+
+                phase_b.add_node(
+                        search_id,
+                        RagTaskType::VectorSearch,
+                        RagBackend::CPU);
+
+                auto * embedding_node =
+                        phase_b.find_node(
+                                embedding_id);
+
+                auto * search_node =
+                        phase_b.find_node(
+                                search_id);
+
+                if (!embedding_node ||
+                    !search_node) {
+                    res_err(
+                            res,
+                            format_error_response(
+                                    "failed to construct "
+                                    "query branch nodes",
+                                    ERROR_TYPE_SERVER));
+                    return res;
+                }
+
+                embedding_node->query_index =
+                        query_index;
+
+                search_node->query_index =
+                        query_index;
+
+                phase_b.add_dependency(
+                        embedding_id,
+                        search_id);
+            }
+
+            phase_b.add_node(
+                    merge_id,
+                    RagTaskType::RetrievalMerge,
+                    RagBackend::CPU);
+
+            phase_b.add_node(
+                    rerank_id,
+                    RagTaskType::Reranking,
+                    RagBackend::CPU);
+
+            for (std::size_t candidate_index = 0;
+                 candidate_index <
+                         runtime->generation_candidates.size();
+                 ++candidate_index) {
+                if (runtime->request
+                            .generation_prefill_backend ==
+                    runtime->request
+                            .generation_decode_backend) {
+                    const int generation_id =
+                            generation_base_id +
+                            static_cast<int>(candidate_index);
+
+                    phase_b.add_node(
+                            generation_id,
+                            RagTaskType::Generation,
+                            RagBackend::CPU);
+
+                    auto * generation_node =
+                            phase_b.find_node(generation_id);
+
+                    if (!generation_node) {
+                        res_err(
+                                res,
+                                format_error_response(
+                                        "failed to construct "
+                                        "generation candidate node",
+                                        ERROR_TYPE_SERVER));
+                        return res;
+                    }
+
+                    generation_node->candidate_index =
+                            candidate_index;
+                    generation_node->allowed_backends = {
+                        RagBackend::CPU,
+                    };
+                    generation_node->stealable = false;
+                    continue;
+                }
+
+                const int prefill_id =
+                        generation_prefill_base_id +
+                        static_cast<int>(candidate_index);
+
+                const int decode_id =
+                        generation_decode_base_id +
+                        static_cast<int>(candidate_index);
+
+                phase_b.add_node(
+                        prefill_id,
+                        RagTaskType::GenerationPrefill,
+                        RagBackend::CPU);
+
+                phase_b.add_node(
+                        decode_id,
+                        RagTaskType::GenerationDecode,
+                        RagBackend::CPU);
+
+                auto * prefill_node =
+                        phase_b.find_node(prefill_id);
+
+                auto * decode_node =
+                        phase_b.find_node(decode_id);
+
+                if (!prefill_node || !decode_node) {
+                    res_err(
+                            res,
+                            format_error_response(
+                                    "failed to construct split "
+                                    "generation candidate nodes",
+                                    ERROR_TYPE_SERVER));
+                    return res;
+                }
+
+                prefill_node->candidate_index =
+                        candidate_index;
+
+                decode_node->candidate_index =
+                        candidate_index;
+
+                // Both nodes perform HTTP orchestration on CPU.
+                // The child completion request selects the actual
+                // Prefill and Decode compute backends.
+                prefill_node->allowed_backends = {
+                    RagBackend::CPU,
+                };
+
+                decode_node->allowed_backends = {
+                    RagBackend::CPU,
+                };
+
+                prefill_node->stealable = false;
+                decode_node->stealable = false;
+            }
+
+            phase_b.add_node(
+                    candidate_merge_id,
+                    RagTaskType::CandidateMerge,
+                    RagBackend::CPU);
+
+            phase_b.add_node(
+                    finalize_id,
+                    RagTaskType::Finalize,
+                    RagBackend::CPU);
+
+            for (std::size_t query_index = 0;
+                 query_index <
+                         runtime->expanded_queries.size();
+                 ++query_index) {
+                const int search_id =
+                        branch_base_id +
+                        static_cast<int>(
+                                query_index * 2) +
+                        1;
+
+                phase_b.add_dependency(
+                        search_id,
+                        merge_id);
+            }
+
+            phase_b.add_dependency(
+                    merge_id,
+                    rerank_id);
+
+            for (std::size_t candidate_index = 0;
+                 candidate_index <
+                         runtime->generation_candidates.size();
+                 ++candidate_index) {
+                if (runtime->request
+                            .generation_prefill_backend ==
+                    runtime->request
+                            .generation_decode_backend) {
+                    const int generation_id =
+                            generation_base_id +
+                            static_cast<int>(candidate_index);
+
+                    phase_b.add_dependency(
+                            rerank_id,
+                            generation_id);
+
+                    phase_b.add_dependency(
+                            generation_id,
+                            candidate_merge_id);
+
+                    continue;
+                }
+
+                const int prefill_id =
+                        generation_prefill_base_id +
+                        static_cast<int>(candidate_index);
+
+                const int decode_id =
+                        generation_decode_base_id +
+                        static_cast<int>(candidate_index);
+
+                phase_b.add_dependency(
+                        rerank_id,
+                        prefill_id);
+
+                phase_b.add_dependency(
+                        prefill_id,
+                        decode_id);
+
+                // Parallel consumers own one executor per server slot.
+                const char * parallel_decode = std::getenv("LLAMA_RAG_PARALLEL_DECODE");
+                const bool parallel_decode_enabled = parallel_decode != nullptr &&
+                        std::strcmp(parallel_decode, "1") == 0;
+                if (!parallel_decode_enabled && candidate_index > 0) {
+                    const int previous_decode_id =
+                            generation_decode_base_id +
+                            static_cast<int>(candidate_index - 1);
+
+                    phase_b.add_dependency(
+                            previous_decode_id,
+                            decode_id);
+                }
+
+                phase_b.add_dependency(
+                        decode_id,
+                        candidate_merge_id);
+            }
+
+            phase_b.add_dependency(
+                    candidate_merge_id,
+                    finalize_id);
+
+            for (auto & node : phase_b.nodes) {
+                node.critical_score =
+                        critical_score_for_task(node.type);
+            }
+
+            if (!scheduler.run(phase_b)) {
+                const std::string error =
+                        runtime->error.empty()
+                                ? "RAG fan-out execution failed"
+                                : runtime->error;
+
+                res_err(
+                        res,
+                        format_error_response(
+                                error,
+                                ERROR_TYPE_SERVER));
+                return res;
+            }
+
+            if (runtime->request.stage_model_residency) {
+                models.unload_and_wait(runtime->request.generation_model);
+            }
+
+            const auto task_type_name =
+                    [](RagTaskType type)
+                            -> const char * {
+                switch (type) {
+                    case RagTaskType::DocumentEmbedding:
+                        return "document_embedding";
+                    case RagTaskType::QueryExpansion:
+                        return "query_expansion";
+                    case RagTaskType::QueryEmbedding:
+                        return "query_embedding";
+                    case RagTaskType::VectorSearch:
+                        return "vector_search";
+                    case RagTaskType::RetrievalMerge:
+                        return "retrieval_merge";
+                    case RagTaskType::Reranking:
+                        return "reranking";
+                    case RagTaskType::Generation:
+                        return "generation";
+                    case RagTaskType::GenerationPrefill:
+                        return "generation_prefill";
+                    case RagTaskType::GenerationDecode:
+                        return "generation_decode";
+                    case RagTaskType::CandidateMerge:
+                        return "candidate_merge";
+                    case RagTaskType::Finalize:
+                        return "finalize";
+                }
+
+                return "unknown";
+            };
+
+            const auto backend_name =
+                    [](RagBackend backend)
+                            -> const char * {
+                switch (backend) {
+                    case RagBackend::CPU:
+                        return "cpu";
+                    case RagBackend::NPU:
+                        return "npu";
+                    case RagBackend::Auto:
+                        return "auto";
+                }
+
+                return "unknown";
+            };
+
+            const auto task_state_name =
+                    [](RagTaskState state)
+                            -> const char * {
+                switch (state) {
+                    case RagTaskState::Pending:
+                        return "pending";
+                    case RagTaskState::Ready:
+                        return "ready";
+                    case RagTaskState::Running:
+                        return "running";
+                    case RagTaskState::Completed:
+                        return "completed";
+                    case RagTaskState::Failed:
+                        return "failed";
+                    case RagTaskState::Cancelled:
+                        return "cancelled";
+                }
+
+                return "unknown";
+            };
+
+            json node_metrics = json::array();
+
+            const auto append_metrics =
+                    [&](const RagExecutionPlan & plan) {
+                for (const auto & entry :
+                     plan.metrics) {
+                    const auto & metric =
+                            entry.second;
+
+                    json item = {
+                        {"node_id", entry.first},
+                        {
+                            "task_type",
+                            task_type_name(
+                                    metric.task_type),
+                        },
+                        {
+                            "queue_wait_ms",
+                            metric.queue_wait_ms,
+                        },
+                        {
+                            "execution_ms",
+                            metric.execution_ms,
+                        },
+                        {
+                            "start_ms",
+                            metric.start_ms,
+                        },
+                        {
+                            "end_ms",
+                            metric.end_ms,
+                        },
+                        {
+                            "preferred_backend",
+                            backend_name(
+                                    metric
+                                            .preferred_backend),
+                        },
+                        {
+                            "actual_backend",
+                            backend_name(
+                                    metric
+                                            .selected_backend),
+                        },
+                        {
+                            "worker_id",
+                            metric.worker_id,
+                        },
+                        {
+                            "stolen",
+                            metric.stolen,
+                        },
+                        {
+                            "status",
+                            task_state_name(
+                                    metric.final_state),
+                        },
+                    };
+
+                    if (metric.query_index !=
+                        RAG_INVALID_INDEX) {
+                        item["query_index"] =
+                                metric.query_index;
+                    }
+
+                    if (metric.candidate_index !=
+                        RAG_INVALID_INDEX) {
+                        item["candidate_index"] =
+                                metric.candidate_index;
+                    }
+
+                    if (!metric.error_message.empty()) {
+                        item["error"] =
+                                metric.error_message;
+                    }
+
+                    node_metrics.push_back(
+                            std::move(item));
+                }
+            };
+
+            append_metrics(phase_a);
+            append_metrics(phase_b);
+
+            // Report wall-clock spans rather than summing node execution
+            // times. Multiple candidate Prefill and Decode nodes may run
+            // concurrently, so summing their durations would double-count
+            // overlapping intervals.
+            const auto task_wall_span_ms =
+                    [&](RagTaskType first_type,
+                        RagTaskType second_type)
+                            -> std::size_t {
+                bool found = false;
+                int64_t earliest_start_ms = 0;
+                int64_t latest_end_ms = 0;
+
+                for (const auto & entry :
+                     phase_b.metrics) {
+                    const auto & metric =
+                            entry.second;
+
+                    if (metric.task_type != first_type &&
+                        metric.task_type != second_type) {
+                        continue;
+                    }
+
+                    if (metric.final_state !=
+                                RagTaskState::Completed ||
+                        metric.end_ms < metric.start_ms) {
+                        continue;
+                    }
+
+                    if (!found ||
+                        metric.start_ms <
+                                earliest_start_ms) {
+                        earliest_start_ms =
+                                metric.start_ms;
+                    }
+
+                    if (!found ||
+                        metric.end_ms >
+                                latest_end_ms) {
+                        latest_end_ms =
+                                metric.end_ms;
+                    }
+
+                    found = true;
+                }
+
+                return found &&
+                               latest_end_ms >
+                                       earliest_start_ms
+                        ? static_cast<std::size_t>(
+                                  latest_end_ms -
+                                  earliest_start_ms)
+                        : 0;
+            };
+
+            runtime->generation_sub_metrics.prefill_ms =
+                    task_wall_span_ms(
+                            RagTaskType::GenerationPrefill,
+                            RagTaskType::GenerationPrefill);
+            runtime->generation_sub_metrics.prefill_stage_ms =
+                    runtime->generation_sub_metrics.prefill_ms;
+
+            int64_t latest_prefill_end_ms = 0;
+            std::size_t completed_prefill_candidates = 0;
+            for (const auto & entry : phase_b.metrics) {
+                const auto & metric = entry.second;
+                if (metric.task_type != RagTaskType::GenerationPrefill ||
+                    metric.final_state != RagTaskState::Completed ||
+                    metric.end_ms < metric.start_ms) {
+                    continue;
+                }
+                latest_prefill_end_ms = std::max(latest_prefill_end_ms, metric.end_ms);
+                completed_prefill_candidates++;
+            }
+
+            const int64_t hot_start_ms =
+                    runtime->generation_prefill_hot_start_ms.load(std::memory_order_relaxed);
+            runtime->generation_sub_metrics.prefill_hot_ms =
+                    hot_start_ms < latest_prefill_end_ms
+                            ? static_cast<std::size_t>(latest_prefill_end_ms - hot_start_ms)
+                            : 0;
+            runtime->generation_sub_metrics.model_load_ms =
+                    runtime->generation_model_load_ms.load(std::memory_order_relaxed);
+            runtime->generation_sub_metrics.model_load_triggered =
+                    runtime->generation_model_load_triggered.load(std::memory_order_relaxed);
+            SRV_INF(
+                    "GEN_PREFILL_STAGE_SUMMARY request=%llu stage_ms=%zu "
+                    "model_load_ms=%zu model_load_triggered=%s hot_ms=%zu "
+                    "candidate_count=%zu completed_candidates=%zu "
+                    "span=earliest_start_to_latest_handoff\n",
+                    static_cast<unsigned long long>(runtime->request_id),
+                    runtime->generation_sub_metrics.prefill_stage_ms,
+                    runtime->generation_sub_metrics.model_load_ms,
+                    runtime->generation_sub_metrics.model_load_triggered ? "true" : "false",
+                    runtime->generation_sub_metrics.prefill_hot_ms,
+                    runtime->generation_candidates.size(),
+                    completed_prefill_candidates);
+
+            runtime->generation_sub_metrics.decode_ms =
+                    task_wall_span_ms(
+                            RagTaskType::GenerationDecode,
+                            RagTaskType::GenerationDecode);
+
+            stage_metrics.generation_ms =
+                    task_wall_span_ms(
+                            RagTaskType::GenerationPrefill,
+                            RagTaskType::GenerationDecode);
+
+            stage_metrics.total_ms =
+                    elapsed_ms(total_start_ms);
+
+            runtime->stage_metrics = stage_metrics;
+
+            json branch_results = json::array();
+
+            for (const auto & branch :
+                 runtime->query_branches) {
+                branch_results.push_back({
+                    {
+                        "query_index",
+                        branch.query_index,
+                    },
+                    {"query", branch.query},
+                    {
+                        "retrieval_indices",
+                        branch.retrieval_indices,
+                    },
+                    {"success", branch.success},
+                });
+            }
+
+            json generation_candidate_results =
+                    json::array();
+
+            for (const auto & candidate :
+                 runtime->generation_candidates) {
+                json item = {
+                    {
+                        "candidate_index",
+                        candidate.candidate_index,
+                    },
+                    {
+                        "source_query_index",
+                        candidate.source_query_index ==
+                                RAG_INVALID_INDEX
+                                ? json(nullptr)
+                                : json(
+                                      candidate
+                                              .source_query_index),
+                    },
+                    {"seed", candidate.seed},
+                    {"content", candidate.content},
+                    {
+                        "generated_tokens",
+                        candidate.generated_tokens,
+                    },
+                    {
+                        "stop_reason",
+                        candidate.stop_reason,
+                    },
+                    {
+                        "prefill_success",
+                        candidate.prefill_success,
+                    },
+                    {
+                        "generation_handoff_handle",
+                        candidate.generation_handoff_handle,
+                    },
+                    {
+                        "generation_handoff_state_bytes",
+                        candidate
+                                .generation_handoff_state_bytes,
+                    },
+                    {
+                        "generation_handoff_logits_count",
+                        candidate
+                                .generation_handoff_logits_count,
+                    },
+                    {
+                        "generation_handoff_producer_backend",
+                        candidate
+                                .generation_handoff_producer_backend,
+                    },
+                    {"success", candidate.success},
+                };
+
+                if (!candidate.error.empty()) {
+                    item["error"] = candidate.error;
+                }
+
+                generation_candidate_results.push_back(
+                        std::move(item));
+            }
+
+            json selected_candidate_index = nullptr;
+
+            if (runtime
+                        ->selected_generation_candidate_index !=
+                RAG_INVALID_INDEX) {
+                selected_candidate_index =
+                        runtime
+                                ->selected_generation_candidate_index;
+            }
+
+            res_ok(
+                    res,
+                    {
+                        {
+                            "answer",
+                            runtime->final_answer,
+                        },
+                        {
+                            "generation_candidate_repeats",
+                            runtime->request
+                                    .generation_candidate_repeats,
+                        },
+                        {
+                            "selected_generation_candidate_index",
+                            selected_candidate_index,
+                        },
+                        {
+                            "generation_candidates",
+                            generation_candidate_results,
+                        },
+                        {
+                            "sub_queries",
+                            runtime->expanded_queries,
+                        },
+                        {
+                            "query_branches",
+                            branch_results,
+                        },
+                        {
+                            "context_chunks",
+                            runtime->reranked_chunks,
+                        },
+                        {
+                            "mode_requested",
+                            requested_mode,
+                        },
+                        {
+                            "mode_used",
+                            requested_mode,
+                        },
+                        {
+                            "scheduler_metrics",
+                            node_metrics,
+                        },
+                        {
+                            "stage_metrics",
+                            {
+                                {
+                                    "generation_ms",
+                                    stage_metrics.generation_ms,
+                                },
+                                {
+                                    "generation_prefill_ms",
+                                    runtime
+                                            ->generation_sub_metrics
+                                            .prefill_ms,
+                                },
+                                {
+                                    "generation_prefill_stage_ms",
+                                    runtime
+                                            ->generation_sub_metrics
+                                            .prefill_stage_ms,
+                                },
+                                {
+                                    "generation_model_load_ms",
+                                    runtime
+                                            ->generation_sub_metrics
+                                            .model_load_ms,
+                                },
+                                {
+                                    "generation_model_load_triggered",
+                                    runtime
+                                            ->generation_sub_metrics
+                                            .model_load_triggered,
+                                },
+                                {
+                                    "generation_prefill_hot_ms",
+                                    runtime
+                                            ->generation_sub_metrics
+                                            .prefill_hot_ms,
+                                },
+                                {
+                                    "generation_decode_ms",
+                                    runtime
+                                            ->generation_sub_metrics
+                                            .decode_ms,
+                                },
+                                {
+                                    "total_ms",
+                                    stage_metrics.total_ms,
+                                },
+                            },
+                        },
+                    });
+
+            return res;
+        }
 
         const std::string doc =
                 json_value(body, "doc", std::string());
@@ -2030,10 +3350,15 @@ void server_models_routes::init_routes() {
 
         // Compute document embeddings through the Router's synchronous
         // internal model interface.
+        const auto document_embedding_start_ms = ggml_time_ms();
+
         const std::vector<std::vector<float>> doc_embeddings =
                 models.request_model_embeddings(
                         embedding_model,
                         source_chunks);
+
+        stage_metrics.document_embedding_ms =
+                elapsed_ms(document_embedding_start_ms);
 
         std::vector<std::string> retrieval_queries = {query};
         std::vector<std::string> sub_queries;
@@ -2042,6 +3367,8 @@ void server_models_routes::init_routes() {
         std::string expansion_model_used;
 
         if (enable_query_expansion) {
+            const auto query_expansion_start_ms = ggml_time_ms();
+
             expansion_model_used = expansion_model.empty()
                     ? generation_model
                     : expansion_model;
@@ -2078,18 +3405,28 @@ void server_models_routes::init_routes() {
             if (!sub_queries.empty()) {
                 retrieval_queries = sub_queries;
             }
+
+            stage_metrics.query_expansion_ms =
+                    elapsed_ms(query_expansion_start_ms);
         }
+
+        const auto query_embedding_start_ms = ggml_time_ms();
 
         const std::vector<std::vector<float>> query_embeddings =
                 models.request_model_embeddings(
                         embedding_model,
                         retrieval_queries);
 
+        stage_metrics.query_embedding_ms =
+                elapsed_ms(query_embedding_start_ms);
+
         if (query_embeddings.size() != retrieval_queries.size()) {
             throw std::runtime_error(
                     "query embedding response count does not match "
                     "retrieval query count");
         }
+
+        const auto vector_search_start_ms = ggml_time_ms();
 
         std::vector<std::size_t> source_indices;
         source_indices.reserve(source_chunks.size());
@@ -2117,6 +3454,9 @@ void server_models_routes::init_routes() {
                         per_query_hits,
                         static_cast<std::size_t>(top_k));
 
+        stage_metrics.vector_search_ms =
+                elapsed_ms(vector_search_start_ms);
+
         std::vector<std::string> retrieved_chunks;
         retrieved_chunks.reserve(retrieved_indices.size());
 
@@ -2143,6 +3483,8 @@ void server_models_routes::init_routes() {
         json rerank_results = json::array();
 
         if (enable_reranking) {
+            const auto reranking_start_ms = ggml_time_ms();
+
             const json ranked_candidates =
                     models.request_model_rerank(
                             rerank_model,
@@ -2175,6 +3517,9 @@ void server_models_routes::init_routes() {
                      ranked_item["relevance_score"]},
                 });
             }
+
+            stage_metrics.reranking_ms =
+                    elapsed_ms(reranking_start_ms);
         }
 
         std::vector<std::string> context_chunks;
@@ -2198,6 +3543,8 @@ void server_models_routes::init_routes() {
         // The current baseline uses a Base model rather than an
         // instruction/chat model. Therefore, use llama.cpp's raw
         // completion endpoint instead of /v1/chat/completions.
+        const auto generation_start_ms = ggml_time_ms();
+
         const std::string prompt =
                 build_generation_prompt(query, context_chunks);
 
@@ -2223,6 +3570,9 @@ void server_models_routes::init_routes() {
         const std::string answer =
                 generation_response["content"].get<std::string>();
 
+        stage_metrics.generation_ms =
+                elapsed_ms(generation_start_ms);
+
         const std::string mode =
                 enable_query_expansion
                         ? (enable_reranking
@@ -2235,9 +3585,22 @@ void server_models_routes::init_routes() {
                                      "retrieval_augmented_sequential"
                                    : "retrieval_augmented_sequential");
 
+        stage_metrics.total_ms = elapsed_ms(total_start_ms);
+
+        const json stage_metrics_json = {
+            {"document_embedding_ms", stage_metrics.document_embedding_ms},
+            {"query_expansion_ms", stage_metrics.query_expansion_ms},
+            {"query_embedding_ms", stage_metrics.query_embedding_ms},
+            {"vector_search_ms", stage_metrics.vector_search_ms},
+            {"reranking_ms", stage_metrics.reranking_ms},
+            {"generation_ms", stage_metrics.generation_ms},
+            {"total_ms", stage_metrics.total_ms},
+        };
+
         json response_data = {
             {"answer", answer},
             {"mode", mode},
+            {"stage_metrics", stage_metrics_json},
             {"generation_model", generation_model},
             {"embedding_model", embedding_model},
             {"enable_reranking", enable_reranking},

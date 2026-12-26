@@ -52,6 +52,18 @@ struct task_params {
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
     bool return_tokens   = false;
+
+    // Generation Prefill/Decode separation.
+    //
+    // When enabled, the server exports Prompt sequence memory and the
+    // final Prefill logits before any generated token is sampled.
+    // The Decode backend owns the sampler and RNG from the first token.
+    bool generation_handoff = false;
+    bool generation_prefill_only = false;
+    std::uint64_t generation_handoff_handle = 0;
+
+    std::string generation_prefill_backend = "cpu";
+    std::string generation_decode_backend  = "cpu";
     bool return_progress = false;
 
     int32_t sse_ping_interval = 30; // seconds between SSE comment pings while the stream stays silent, -1 disables
@@ -360,6 +372,12 @@ struct server_task_result_cmpl_final : server_task_result {
     std::vector<std::string>  response_fields;
 
     task_params generation_params;
+
+    bool generation_prefill_only = false;
+    std::uint64_t generation_handoff_handle = 0;
+    std::size_t generation_handoff_state_bytes = 0;
+    std::size_t generation_handoff_logits_count = 0;
+    std::string generation_handoff_producer_backend;
 
     // response formatting
     bool               verbose  = false;

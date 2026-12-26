@@ -330,10 +330,17 @@ public:
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
     ggml_tensor * get_v_idxs() const { return self_v_idxs; }
 
+    ggml_tensor * get_k_idxs_sparse() const { return self_k_idxs_sparse; }
+    ggml_tensor * get_v_idxs_sparse() const { return self_v_idxs_sparse; }
+
     ggml_tensor * get_kq_mask() const { return self_kq_mask_cnv; }
 
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
+
+    // Sparse attention: I32 index tensors for ggml_get_rows
+    ggml_tensor * self_k_idxs_sparse = nullptr; // I32 [n_sparse, n_stream]
+    ggml_tensor * self_v_idxs_sparse = nullptr; // I32 [n_sparse, n_stream] or 4D for transposed V
 
     ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
@@ -370,10 +377,14 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
+    ggml_tensor * get_k_idxs_sparse() const { return self_k_idxs_sparse; }
 
     ggml_tensor * get_kq_mask() const { return self_kq_mask_cnv; }
 
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
+
+    // Sparse attention: I32 index tensor for ggml_get_rows
+    ggml_tensor * self_k_idxs_sparse = nullptr; // I32 [n_sparse, n_stream]
 
     ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
@@ -685,6 +696,27 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
 
+    // layer range for chunked execution: il_start inclusive, il_end exclusive
+    // default: il_end = -1 means use n_layer
+    int il_start = 0;
+    int il_end   = -1;
+
+    // per-layer skip flags for self-speculative drafting: [n_layer()], true = bypass the layer
+    //   (residual pass-through, no attention/FFN, no KV write). empty = no skipping
+    std::vector<bool> layer_skip;
+
+    // optional: raw pre-residual intermediate capture (ConfLayers validation). When non-null,
+    //   the graph callback stores the layer's raw attention/feed-forward output tensors in
+    //   these per-layer vectors, and set_outputs() marks them as graph outputs so they are
+    //   readable after the compute (via llama_get_intermediate_output).
+    std::vector<ggml_tensor *> * capture_attn = nullptr;
+    std::vector<ggml_tensor *> * capture_ffn  = nullptr;
+
+    // optional: pre-computed hidden state from previous chunk (for pipeline)
+    struct ggml_tensor * input_hidden_state = nullptr;
+    // optional: output tensor to capture hidden state for next chunk
+    struct ggml_tensor * output_hidden_state = nullptr;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -766,6 +798,15 @@ struct llm_graph_params {
 
         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
         if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
+            return false;
+        }
+
+        if (layer_skip != other.layer_skip) {
+            return false;
+        }
+
+        // intermediate capture changes the set of marked graph outputs -> topology differs
+        if (capture_attn != other.capture_attn || capture_ffn != other.capture_ffn) {
             return false;
         }
 
@@ -888,6 +929,8 @@ struct llm_graph_context {
 
     const int64_t n_embd;
     const int64_t n_layer;
+    int n_layer_end() const { return il_end_ < 0 ? (int)n_layer : il_end_; }
+    int n_layer_start() const { return il_start_; }
     const int64_t n_layer_nextn;
     const int64_t n_rot;
     const int64_t n_ctx;       // user-specified context size (can be different from n_ctx_train)
@@ -933,6 +976,17 @@ struct llm_graph_context {
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
+
+    int il_start_ = 0;
+    int il_end_   = -1;
+
+    // per-layer skip flags for self-speculative drafting (see llm_graph_params::layer_skip)
+    std::vector<bool> layer_skip;
+
+    // true if layer il should be bypassed entirely (residual pass-through, no attention/FFN, no KV write)
+    bool n_layer_skip(int il) const {
+        return il >= 0 && il < (int) layer_skip.size() && layer_skip[il];
+    }
 
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;

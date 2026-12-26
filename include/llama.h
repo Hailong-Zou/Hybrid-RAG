@@ -292,6 +292,16 @@ extern "C" {
         ggml_backend_buffer_type_t buft;
     };
 
+    enum llama_stream_engine { LLAMA_STREAM_ENGINE_MADVISE=0, LLAMA_STREAM_ENGINE_RING=1 };
+    enum llama_stream_io { LLAMA_STREAM_IO_PREAD=0, LLAMA_STREAM_IO_PAGE_CACHE=1, LLAMA_STREAM_IO_DIRECT=2 };
+    struct llama_stream_stats {
+        uint64_t bytes_read, fetches, waits, read_failures, allocated_bytes;
+        double io_ms, wait_ms;
+        int32_t n_resident_layers, n_streamed_layers, n_slots;
+    };
+    LLAMA_API enum llama_stream_engine llama_stream_engine_default(void);
+    LLAMA_API void llama_get_stream_stats(const struct llama_context * ctx, struct llama_stream_stats * out);
+
     struct llama_model_params {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
@@ -328,6 +338,14 @@ extern "C" {
         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
+        bool stream_weights;
+        int32_t stream_slots;
+        enum llama_stream_io stream_io;
+        int32_t stream_chunk;  // consecutive layers sharing one ring slot (1 = one layer per slot)
+        bool no_mmap_prefetch;// skip eager mmap prefetch (MAP_POPULATE+WILLNEED) at load
+
+        // [EXPERIMENTAL] logical transformer-layer chunks for model-weight residency
+        int32_t layer_chunks; // 0=disabled, N=chunks (must divide n_layer)
     };
 
     struct llama_sampler_seq_config {
@@ -386,6 +404,19 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+
+        // cluster-based KV cache attention + offloading [EXPERIMENTAL]
+        bool  cluster_attn;            // enable cluster-based sparse attention
+        int   cluster_k;               // Top-K clusters to attend
+        float cluster_var_threshold;    // variance threshold for cluster split
+        int   max_resident_clusters;   // max clusters kept in memory
+        int   cluster_update_interval; // steps between cluster updates (default 1)
+        int   cluster_topk_tokens;     // max tokens for score-based sparse attn (0=all)
+        int   cluster_max_prefetch;    // max clusters to prefetch ahead
+        bool  cluster_score_select;    // use score-based token selection
+
+        // layer-by-layer weight offloading
+        int   layer_chunks;           // 0=disabled, N=rounds to stream the whole model in (skip-aware: a round loads ceil(n_layer/N) layer indices minus its skipped layers)
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -622,6 +653,14 @@ extern "C" {
 
     // Returns the total number of parameters in the model
     LLAMA_API uint64_t llama_model_n_params(const struct llama_model * model);
+
+    // Devices associated with the loaded model.
+    LLAMA_API int32_t llama_model_n_devices(
+            const struct llama_model * model);
+
+    LLAMA_API ggml_backend_dev_t llama_model_get_device(
+            const struct llama_model * model,
+            int i);
 
     // Returns true if the model contains an encoder that requires llama_encode() call
     LLAMA_API bool llama_model_has_encoder(const struct llama_model * model);
@@ -912,6 +951,14 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // Rebuild derived cluster-attention metadata from the native KV state
+    // after a sequence-state restore. This is a no-op when cluster attention
+    // is disabled. It must run after llama_state_seq_set_data_ext() and before
+    // the first decode graph is built for the restored sequence.
+    LLAMA_API bool llama_kv_cache_cluster_rebuild_after_restore(
+            struct llama_context * ctx,
+                    llama_seq_id   dest_seq_id);
+
     //
     // Decoding
     //
@@ -985,6 +1032,36 @@ extern "C" {
     // Set whether to use causal attention or not
     // If set to true, the model will only attend to the past tokens
     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);
+
+    // Set the set of layers to skip entirely (self-speculative drafting / ConfLayers).
+    // A skipped layer is bypassed: residual pass-through, no attention/FFN, and no KV write.
+    // Pass layer_ids == nullptr / n_layer_ids == 0 to disable skipping. The graph is rebuilt on the next decode.
+    LLAMA_API void llama_set_layer_skip(struct llama_context * ctx, const int32_t * layer_ids, int32_t n_layer_ids);
+
+    // Set the per-layer "never evict" set for --layer-chunks weight offloading.
+    // Layers in this set stay resident in RAM (shared by every graph); all other layers
+    // stream from flash in chunks. Only meaningful when layer_chunks > 0. Pass
+    // layer_ids == nullptr / n_layer_ids == 0 to clear. The graph is rebuilt on the next decode.
+    LLAMA_API void llama_set_resident_layers(struct llama_context * ctx, const int32_t * layer_ids, int32_t n_layer_ids);
+    LLAMA_API void llama_set_resident_layers_ex(struct llama_context * ctx, const int32_t * layer_ids, int32_t n_layer_ids, bool prefault_stream);
+
+    // Enable/disable capture of the raw pre-residual attention ("attn_out") and feed-forward
+    // ("ffn_out") outputs of every layer during the next llama_decode() (ConfLayers validation).
+    // Enable before the decode, read the results with llama_get_intermediate_output(), then disable.
+    // Enabling or disabling forces a graph rebuild on the next decode.
+    LLAMA_API void llama_set_intermediate_capture(struct llama_context * ctx, bool enable);
+
+    // Copies the raw output captured for layer `il` into `data` as float[n_tokens][n_embd]
+    // (row-major). `name` is "attn_out" or "ffn_out". Returns the number of tokens copied, or 0
+    // if `il` was not captured (e.g. the layer was skipped during the capture decode).
+    LLAMA_API int32_t llama_get_intermediate_output(struct llama_context * ctx, const char * name, int32_t il, float * data, int32_t max_rows);
+
+    // Force the cluster-based KV cache to always return the full K/V view, disabling sparse
+    // cluster attention (get_k/get_v no longer return a cluster-selected token subset). Cluster
+    // bookkeeping (init/update/persist/evict) still runs. Required by the ConfLayers module:
+    // its multi-seq tree verification needs the full KV, and its draft phase must not use
+    // clustered attention. No-op when the context's memory is not a cluster cache.
+    LLAMA_API void llama_set_cluster_full_attn(struct llama_context * ctx, bool force);
 
     // Set whether the model is in warmup mode or not
     // If true, all model tensors are activated during llama_decode() to load and cache their weights.

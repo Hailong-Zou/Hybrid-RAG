@@ -7,6 +7,23 @@
 extern "C" {
 #endif
 
+    // Scoped to the caller thread; only explicitly tagged RAG Decode work is gated.
+    GGML_BACKEND_API void ggml_cpu_rag_graph_scope(const void * context, int tokens,
+            ggml_abort_callback abort, void * abort_data);
+    GGML_BACKEND_API void ggml_cpu_rag_graph_scope_clear(void);
+    GGML_BACKEND_API void ggml_cpu_rag_graph_metadata(const void * context, int tokens);
+    GGML_BACKEND_API void ggml_cpu_rag_graph_notify_cancel(void);
+    GGML_BACKEND_API void ggml_cpu_rag_graph_shutdown(void);
+    GGML_BACKEND_API bool ggml_cpu_rag_verify_trace(bool enabled);
+    GGML_BACKEND_API void ggml_cpu_rag_verify_bind(const void * context, uint64_t parent, uint64_t fragment, int tokens);
+    struct ggml_cpu_rag_verify_scope {
+        const void * context;
+        int threads;
+    };
+    GGML_BACKEND_API struct ggml_cpu_rag_verify_scope ggml_cpu_rag_verify_enter(const void * context, int threads);
+    GGML_BACKEND_API void ggml_cpu_rag_verify_leave(struct ggml_cpu_rag_verify_scope previous);
+    GGML_BACKEND_API int ggml_cpu_rag_verify_threads(const void * context);
+
     // the compute plan that needs to be prepared for ggml_graph_compute()
     // since https://github.com/ggml-org/ggml/issues/287
     struct ggml_cplan {
