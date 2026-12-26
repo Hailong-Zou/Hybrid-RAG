@@ -51,7 +51,7 @@ def qualify(folder, mode):
     require(
         set(data)
         == {request[k + "_model"] for k in ("generation", "planner", "embedding", "rerank")},
-        "Model set does not match PLK110 reference",
+        "Model set does not match 8Gen5 reference",
     )
     digest = hashlib.sha256(
         (json.dumps(request, ensure_ascii=False, indent=2) + "\n").encode()

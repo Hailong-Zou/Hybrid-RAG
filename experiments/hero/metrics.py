@@ -1,4 +1,4 @@
-"""Read one PLK110 trial directory. No archives are extracted and no server is started."""
+"""Read one 8Gen5 trial directory. No archives are extracted and no server is started."""
 
 import argparse
 import csv

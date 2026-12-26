@@ -1,4 +1,4 @@
-"""Create isolated inputs for the PLK110 workflow and generation studies. No device I/O."""
+"""Create isolated inputs for the 8Gen5 workflow and generation studies. No device I/O."""
 
 import argparse
 import json
