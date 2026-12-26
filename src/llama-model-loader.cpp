@@ -1724,3 +1724,9 @@ void llama_model_loader::print_info() const {
         LLAMA_LOG_INFO("%s: file size   = %.2f GiB (%.2f BPW) \n", __func__, n_bytes/1024.0/1024.0/1024.0, n_bytes*8.0/n_elements);
     }
 }
+
+void llama_model_loader::keep_mapped(uint32_t idx, size_t offs, size_t len) {
+    if (idx >= mmaps_used.size()) return;
+    mmaps_used[idx].first = std::min(mmaps_used[idx].first, offs);
+    mmaps_used[idx].second = std::max(mmaps_used[idx].second, offs + len);
+}

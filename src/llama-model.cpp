@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-stream.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -9,6 +10,7 @@
 #include "llama-model-loader.h"
 
 #include <sys/mman.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include "llama-kv-cache.h"
@@ -42,6 +44,41 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+
+struct llama_paging_observation {
+    const char * action;
+    int first, last, advice;
+    bool enabled;
+    int64_t start = 0, before = -1;
+    static int64_t available() {
+        FILE * f = std::fopen("/proc/meminfo", "r");
+        if (!f) return -1;
+        char line[256];
+        unsigned long long kb;
+        int64_t result = -1;
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) { result = kb * 1024; break; }
+        }
+        std::fclose(f);
+        return result;
+    }
+    llama_paging_observation(const char * op, int lo, int hi, int hint = -1) :
+        action(op), first(lo), last(hi), advice(hint) {
+        const char * e = std::getenv("LLAMA_LAYER_PAGING_TRACE");
+        enabled = e && std::strcmp(e, "1") == 0;
+        if (enabled) { start = ggml_time_us(); before = available(); }
+    }
+    ~llama_paging_observation() {
+        if (!enabled) return;
+        const auto after = available();
+        const auto end = ggml_time_us();
+        std::fprintf(stderr, "LAYER_PAGING_EVENT action=%s first=%d last=%d advice=%d "
+            "start_mono_us=%lld end_mono_us=%lld MemAvailable_before_B=%lld MemAvailable_after_B=%lld "
+            "completion=attempt_observed_not_physical_eviction_proof\n", action, first, last, advice,
+            (long long) start, (long long) end, (long long) before, (long long) after);
+    }
+};
 
 static bool llama_repack_single_slot_requested() {
     const char * env = std::getenv("LLAMA_REPACK_SINGLE_SLOT");
@@ -1003,6 +1040,9 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 }
 
 struct llama_model::impl {
+    std::unique_ptr<llama_stream> stream;
+    std::string stream_pattern;
+    std::vector<llama_model_tensor_buft_override> stream_overrides;
     impl() = default;
     ~impl() = default;
 
@@ -1435,6 +1475,27 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
+    if (params.stream_weights && !ml.no_alloc) {
+        if (!ml.use_mmap || params.n_gpu_layers != 0 || (params.stream_slots < 2 || params.stream_slots > 64)) {
+            throw std::runtime_error("ring A requires mmap CPU model and 2..64 slots");
+        }
+        if (params.stream_chunk < 1 || params.stream_chunk > 256) {
+            throw std::runtime_error("ring stream_chunk must be in [1,256]");
+        }
+        pimpl->stream = std::make_unique<llama_stream>();
+        std::string pattern = "blk\\.(";
+        for (int i=0;i<n_layer_all;++i) { if(i) pattern += "|"; pattern += std::to_string(i); }
+        pattern += ")\\.";
+        pimpl->stream_pattern = std::move(pattern);
+        if (params.tensor_buft_overrides) {
+            for (auto * o=params.tensor_buft_overrides;o->pattern;++o) pimpl->stream_overrides.push_back(*o);
+        }
+        pimpl->stream_overrides.push_back({pimpl->stream_pattern.c_str(), llama_stream_buffer_type(pimpl->stream.get())});
+        pimpl->stream_overrides.push_back({nullptr,nullptr});
+        ml.tensor_buft_overrides = pimpl->stream_overrides.data();
+        pimpl->has_tensor_overrides = true;
+    }
+
     // create tensors for the weights
     {
         // TODO: move to a separate function
@@ -1626,6 +1687,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const bool prefetch = !params.no_mmap_prefetch;
     ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
+    if (pimpl->stream && !setup_layer_stream(ml)) return false;
 
     // create the backend buffers
     std::vector<std::pair<ggml_context *, llama_buf_map>> ctx_buf_maps;
@@ -2142,6 +2204,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         if (!ml.load_all_data(ctx, buf_map, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             return false;
         }
+    }
+
+    if (pimpl->stream) {
+        for (const auto & item : tensors_by_name) {
+            const auto * w=ml.get_weight(item.first.c_str());
+            if (w && pimpl->stream->is_streamed(item.second)) ml.keep_mapped(w->idx,w->offs,ggml_nbytes(item.second));
+        }
+        pimpl->stream->drop_file_cache();
     }
 
     // llama_model_loader is destroyed after model load.  Keep the original
@@ -2798,6 +2868,7 @@ bool llama_model::repack_prefetch_chunk_async(int32_t chunk_id) const {
                 std::launch::async,
                 [this, binding, chunk_id, async_backend_set, slot]()
                         -> llama_model::impl::repack_prefetch_result {
+                    llama_paging_observation observation("async_group_read", chunk_id, chunk_id);
                     llama_model::impl::repack_prefetch_result result;
                     result.chunk_id = chunk_id;
 
@@ -3013,6 +3084,7 @@ bool llama_model::repack_load_chunk(int32_t chunk_id) const {
     if (!supports_repack_chunk_residency()) {
         return false;
     }
+    llama_paging_observation observation("repack_group_load", chunk_id, chunk_id);
 
     llama_model::impl::repack_chunk_binding * binding = nullptr;
 
@@ -3191,9 +3263,27 @@ bool llama_model::repack_load_chunk(int32_t chunk_id) const {
                         load_size,
                         fp);
 
+                const int64_t read_us = ggml_time_us() - read_t0;
+
+#if defined(POSIX_FADV_DONTNEED)
+                const char * cache_drop_env =
+                        std::getenv("LLAMA_REPACK_PREPACK_CACHE_DROP");
+                if (nread == load_size && repack_single_slot_mode() &&
+                        cache_drop_env != nullptr &&
+                        std::strcmp(cache_drop_env, "1") == 0) {
+                    // Computation uses the copied slot, not the file cache.
+                    const int advice_rc = posix_fadvise(
+                            fileno(fp), 0, 0, POSIX_FADV_DONTNEED);
+                    LLAMA_LOG_WARN(
+                            "REPACK_PREPACK_CACHE_ADVICE: chunk=%d slot=%d "
+                            "advice=dontneed requested_bytes=%zu rc=%d "
+                            "completion=advised path=%s\n",
+                            chunk_id, slot_id, load_size, advice_rc,
+                            path.c_str());
+                }
+#endif
+
                 const int close_rc = std::fclose(fp);
-                const int64_t read_us =
-                        ggml_time_us() - read_t0;
 
                 if (nread != load_size || close_rc != 0) {
                     LLAMA_LOG_ERROR(
@@ -3658,6 +3748,7 @@ void llama_model::madvise_layer_weights(
         int il_end,
         int advice,
         const std::vector<bool> & layer_skip) const {
+    llama_paging_observation observation("madvise_layer_range", il_start, il_end, advice);
     size_t total_bytes = 0;
 
     int successes = 0;
@@ -4069,6 +4160,10 @@ llama_model_params llama_model_default_params() {
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
+        /*.stream_weights              =*/ false,
+        /*.stream_slots                =*/ 2,
+        /*.stream_io                   =*/ LLAMA_STREAM_IO_DIRECT,
+        /*.stream_chunk                =*/ 1,
         /*.no_mmap_prefetch            =*/ false,
         /*.layer_chunks                =*/ 0,
     };
@@ -4519,4 +4614,29 @@ const int32_t * llama_model_target_layer_ids(const struct llama_model * model) {
 
 uint32_t llama_model_target_layer_ids_n(const struct llama_model * model) {
     return (uint32_t) model->target_layer_ids.size();
+}
+
+llama_stream * llama_model::get_stream() const { return pimpl->stream.get(); }
+
+bool llama_model_base::setup_layer_stream(llama_model_loader & ml) {
+    auto * stream = get_stream();
+    auto * buft = llama_stream_buffer_type(stream);
+    for (const auto & file : ml.files) if (stream->add_file(file->path(),file->size()) < 0) return false;
+    for (const auto & entry : ml.ctx_map) {
+        if (entry.first.buft != buft) continue;
+        for (auto * t=ggml_get_first_tensor(entry.second.get());t;t=ggml_get_next_tensor(entry.second.get(),t)) {
+            const auto * w=ml.get_weight(ggml_get_name(t));
+            if (!w || !stream->add_tensor(w->idx,w->offs,ggml_nbytes(t),ggml_get_name(t),t)) return false;
+        }
+    }
+    std::vector<char *> bases;
+    for (const auto & mapping : ml.mappings) bases.push_back((char *)mapping->addr());
+    return stream->finalize(hparams.n_layer(),params.stream_slots,params.stream_io,bases,params.stream_chunk);
+}
+
+enum llama_stream_engine llama_stream_engine_default(void) {
+    const char * e=getenv("LLAMA_STREAM_ENGINE");
+    if (!e || strcmp(e,"madvise")==0) return LLAMA_STREAM_ENGINE_MADVISE;
+    if (strcmp(e,"ring")==0) return LLAMA_STREAM_ENGINE_RING;
+    throw std::invalid_argument("LLAMA_STREAM_ENGINE must be madvise or ring");
 }

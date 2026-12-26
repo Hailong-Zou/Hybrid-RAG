@@ -1,0 +1,51 @@
+[qwen3-4b]
+model = @MODEL_DIR@/Qwen3-4B-Q4_0.gguf
+ctx-size = 2048
+threads = 4
+threads-batch = 4
+batch-size = 128
+ubatch-size = 128
+device = HTP0
+n-gpu-layers = 99
+no-mmap = true
+direct-io = true
+generation-decode-cpu = true
+cluster-attn = false
+layer-chunks = 0
+conflayer = false
+conflayer-ngram-spec = false
+
+[qwen3-embedding-0.6b]
+model = @MODEL_DIR@/Qwen3-Embedding-0.6B-Q8_0.gguf
+ctx-size = 4096
+threads = 4
+threads-batch = 4
+device = HTP0
+n-gpu-layers = 99
+embeddings = true
+verbosity = 5
+
+[qwen3-reranker-0.6b]
+model = @MODEL_DIR@/Qwen3-Reranker-0.6B-q8_0-rank-fixed.gguf
+ctx-size = 4096
+threads = 4
+threads-batch = 4
+device = HTP0
+n-gpu-layers = 99
+reranking = true
+verbosity = 5
+
+[qwen3-planner-1.7b]
+model = @MODEL_DIR@/Qwen3-1.7B-Q4_0.gguf
+ctx-size = 2048
+threads = 4
+threads-batch = 4
+device = HTP0
+n-gpu-layers = 99
+generation-decode-cpu = false
+layer-chunks = 0
+conflayer = false
+conflayer-ngram-spec = false
+no-mmap = false
+direct-io = false
+jinja = true

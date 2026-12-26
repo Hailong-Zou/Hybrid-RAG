@@ -1,8 +1,11 @@
 #include "server-generation-executor.h"
+#include "server-verify-scope.h"
+#include "server-decode-job.h"
 
 #include "llama-conflayer.h"
-#include "../../src/llama-ext.h"
+#include "llama-ext.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #if defined(__linux__)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -10,6 +13,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +24,58 @@
 #include <vector>
 
 namespace {
+
+thread_local const std::atomic<bool> * rag_job_cancel = nullptr;
+struct rag_job_cancel_scope {
+    const std::atomic<bool> * previous;
+    explicit rag_job_cancel_scope(const std::atomic<bool> * flag) : previous(rag_job_cancel) {
+        rag_job_cancel = flag;
+        ggml_cpu_rag_graph_scope(nullptr, 0, [](void * data) {
+            return data && static_cast<const std::atomic<bool> *>(data)->load(std::memory_order_acquire);
+        }, const_cast<std::atomic<bool> *>(flag));
+    }
+    ~rag_job_cancel_scope() { ggml_cpu_rag_graph_scope_clear(); rag_job_cancel = previous; }
+};
+
+static int read_cpu_decode_n_threads() {
+    const char * value = std::getenv("LLAMA_RAG_CPU_DECODE_THREADS");
+    if (value == nullptr || value[0] == '\0') {
+        return 4;
+    }
+
+    errno = 0;
+    char * end = nullptr;
+    const long parsed = std::strtol(value, &end, 10);
+    if (errno == ERANGE || end == value || *end != '\0' || parsed < 1 || parsed > 4) {
+        throw std::invalid_argument(
+                "LLAMA_RAG_CPU_DECODE_THREADS must be an integer from 1 through 4");
+    }
+    return static_cast<int>(parsed);
+}
+
+static int pipeline_trace_cpu_decode(llama_context * ctx, llama_batch batch, bool verify = false) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("LLAMA_PIPELINE_EXEC_TRACE");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    static std::atomic<uint64_t> next_id{1};
+    const uint64_t id = enabled ? next_id.fetch_add(1) : 0;
+    if (enabled) {
+        std::fprintf(stderr, "PIPE_EXEC event=CPU_GRAPH_CALL_BEGIN mono_us=%lld context=%p call=%llu tokens=%d level=llama_decode_host_call\n",
+                (long long) ggml_time_us(), (void *) ctx, (unsigned long long) id, batch.n_tokens);
+    }
+    server_verify_scope scope(ctx, verify);
+    const int result = llama_decode(ctx, batch);
+    if (enabled) {
+        std::fprintf(stderr, "PIPE_EXEC event=CPU_GRAPH_CALL_END mono_us=%lld context=%p call=%llu result=%d level=llama_decode_host_call\n",
+                (long long) ggml_time_us(), (void *) ctx, (unsigned long long) id, result);
+    }
+    if (result == 2 && rag_job_cancel && rag_job_cancel->load(std::memory_order_acquire)) {
+        fprintf(stderr, "CPU_DECODE_CANCELLED ret=2 verify=%d\n", int(verify));
+        throw server_decode_cancelled{};
+    }
+    return result;
+}
 
 // Only use after every KV byte is zero and all old sequences are discarded.
 static void reclaim_zero_cpu_kv(llama_context * ctx) {
@@ -502,8 +559,11 @@ server_generation_decode_executor(
                 "cannot create Decode executor with an invalid sequence ID");
     }
 
+    const char * tree_control = std::getenv("LLAMA_DIAG_TREE_NO_CONFLAYER");
+    const bool tree_without_skip = tree_control != nullptr &&
+            std::strcmp(tree_control, "1") == 0 && ngram_diag_tree_enabled();
     ngram_spec_enabled_ =
-            conflayer_enabled && conflayer_ngram_spec_enabled;
+            (conflayer_enabled || tree_without_skip) && conflayer_ngram_spec_enabled;
 
     // ConfLayers dynamic optimization evaluates a bounded context window and
     // therefore needs room for multiple outputs even on the sequential path.
@@ -685,8 +745,14 @@ server_generation_decode_executor(
         }
     }
 
-    // Match the dedicated CPU decode context to the four-thread baseline.
-    llama_set_n_threads(ctx_.get(), 4, 4);
+    // Keep batched/tree verification at four threads while varying single-token Decode.
+    const int decode_threads = read_cpu_decode_n_threads();
+    llama_set_n_threads(ctx_.get(), decode_threads, 4);
+    std::fprintf(stderr,
+            "RAG_CPU_DECODE_THREAD_CONFIG context=%p n_threads=%d n_threads_batch=%d\n",
+            static_cast<void *>(ctx_.get()),
+            llama_n_threads(ctx_.get()),
+            llama_n_threads_batch(ctx_.get()));
 
     if (sequence_id_ >=
             static_cast<llama_seq_id>(
@@ -763,6 +829,9 @@ server_generation_decode_executor::
 
 llama_token server_generation_decode_executor::begin(
         const server_generation_handoff & handoff) {
+    rag_job_cancel_scope cancellation(graph_cancel_.get());
+    if (graph_cancel_ && graph_cancel_->load(std::memory_order_acquire))
+        throw std::runtime_error("CPU initialization cancelled before restore");
     reset();
 
     if (reclaim_zero_kv_) {
@@ -790,6 +859,15 @@ llama_token server_generation_decode_executor::begin(
                     static_cast<unsigned long long>(handoff.final_logits_checksum));
         }
 
+        if (std::getenv("LLAMA_RING_RUN_EVIDENCE")) {
+            std::string ids;
+            for (auto token : handoff.prompt_tokens) {
+                if (!ids.empty()) ids += ",";
+                ids += std::to_string(token);
+            }
+            fprintf(stderr, "RING_PROMPT_IDS context=%p position=%d tokens=%s\n",
+                    (void *) ctx_.get(), (int) handoff.next_position, ids.c_str());
+        }
         if (!llama_kv_cache_cluster_rebuild_after_restore(
                     ctx_.get(), sequence_id_)) {
             throw std::runtime_error(
@@ -803,6 +881,9 @@ llama_token server_generation_decode_executor::begin(
             throw std::runtime_error(
                     "failed to initialize ConfLayers after Generation handoff");
         }
+
+        if (graph_cancel_ && graph_cancel_->load(std::memory_order_acquire))
+            throw std::runtime_error("CPU initialization cancelled after restore");
 
         common_params_sampling sampling_params =
                 handoff.sampling_params;
@@ -834,7 +915,7 @@ llama_token server_generation_decode_executor::begin(
         ngram_history_ = handoff.prompt_tokens;
         ngram_ready_ = false;
 
-        if (conflayer_ && ngram_spec_enabled_) {
+        if (ngram_spec_enabled_) {
             ngram_native_framework_ =
                     ngram_native_framework_enabled();
 
@@ -996,9 +1077,14 @@ llama_token server_generation_decode_executor::begin(
     }
 }
 
+void server_generation_decode_executor::notify_graph_cancel() noexcept {
+    ggml_cpu_rag_graph_notify_cancel();
+}
+
 llama_token
 server_generation_decode_executor::decode_next(
-        int32_t remaining_output_tokens) {
+        int32_t remaining_output_tokens) try {
+    rag_job_cancel_scope cancellation(graph_cancel_.get());
     if (!active_ ||
             !sampler_ ||
             pending_token_ == LLAMA_TOKEN_NULL ||
@@ -1029,8 +1115,7 @@ server_generation_decode_executor::decode_next(
 
     if (ngram_spec_enabled_ &&
             ngram_diag_tree_enabled()) {
-        if (conflayer_ &&
-                ngram_ready_ &&
+        if (ngram_ready_ &&
                 try_ngram_tree_speculative_round(
                         remaining_output_tokens)) {
             if (ready_tokens_.empty()) {
@@ -1066,6 +1151,9 @@ server_generation_decode_executor::decode_next(
     }
 
     return decode_next_sequential();
+} catch (const server_decode_cancelled &) {
+    reset();
+    throw;
 }
 
 llama_token
@@ -1083,7 +1171,7 @@ server_generation_decode_executor::decode_next_sequential() {
             true);
 
     const int ret =
-            llama_decode(
+            pipeline_trace_cpu_decode(
                     ctx_.get(),
                     batch.batch);
 
@@ -1482,7 +1570,7 @@ try_ngram_speculative_round(
                     true);
 
             const int shadow_ret =
-                    llama_decode(
+                    pipeline_trace_cpu_decode(
                             ctx_.get(),
                             shadow_batch.batch);
 
@@ -1574,9 +1662,9 @@ try_ngram_speculative_round(
 
     try {
         const int ret =
-                llama_decode(
+                pipeline_trace_cpu_decode(
                         ctx_.get(),
-                        batch.batch);
+                        batch.batch, true);
 
         if (ret != 0) {
             throw std::runtime_error(
@@ -1836,7 +1924,6 @@ server_generation_decode_executor::
 try_ngram_tree_speculative_round(
         int32_t remaining_output_tokens) {
     if (!ngram_spec_enabled_ ||
-            !conflayer_ ||
             !ngram_ready_ ||
             !ctx_ ||
             !sampler_ ||
@@ -1845,8 +1932,9 @@ try_ngram_tree_speculative_round(
         return false;
     }
 
-    const uint32_t until_opt =
-            conflayer_->external_tokens_until_optimization();
+    const uint32_t until_opt = conflayer_
+            ? conflayer_->external_tokens_until_optimization()
+            : std::numeric_limits<uint32_t>::max();
 
     // The root itself consumes one committed Decode position. If the next
     // optimization boundary is immediately after the root, the sequential
@@ -2179,9 +2267,9 @@ try_ngram_tree_speculative_round(
 
     try {
         ret =
-                llama_decode(
+                pipeline_trace_cpu_decode(
                         ctx_.get(),
-                        batch.batch);
+                        batch.batch, true);
 
         if (ret != 0) {
             throw std::runtime_error(
@@ -2369,7 +2457,7 @@ try_ngram_tree_speculative_round(
         // All verifier logits have been consumed at this point. Only now may
         // ConFLayer trigger dynamic_optimization(), which performs another
         // Decode and invalidates those logits.
-        if (!conflayer_->advance_external_tokens(
+        if (conflayer_ && !conflayer_->advance_external_tokens(
                     committed)) {
             throw std::runtime_error(
                     "ConfLayers rejected speculative external advance");

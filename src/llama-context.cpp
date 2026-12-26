@@ -1,6 +1,8 @@
 #include "llama-context.h"
+#include "llama-stream.h"
 
 #include "ggml.h"
+#include "ggml-cpu.h"
 #include "llama-arch.h"
 
 #include <sys/mman.h>
@@ -817,9 +819,288 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+    stream_ring = model.get_stream() && model.get_stream()->enabled();
+    if (stream_ring) {
+        // Several contexts may share one ring: they join as consumers and the ring
+        // holds one window for the whole cohort. Only the cohort being full is fatal.
+        stream_consumer = model.get_stream()->attach_consumer();
+        if (stream_consumer == llama_stream::LLAMA_STREAM_CONSUMER_NONE) {
+            throw std::runtime_error("model ring already has the maximum number of consumers");
+        }
+    }
 }
 
+struct llama_layer_ring_offload {
+    std::vector<int32_t>       plan;        // layers this graph computes, ascending
+    std::vector<ggml_tensor *> boundaries;  // boundaries[k] = the first node of layer plan[k]
+    std::unordered_map<const ggml_tensor *, int32_t> node_pos;
+
+    // Force a compute-group boundary every this many layers instead of at every one.
+    // Slots stay one layer each; only the sync points get coarser. Bounded by the slot
+    // count: the reader can only run n_slots ahead of the last released layer, so a
+    // group of K layers is guaranteed resident only while K <= n_slots.
+    // (LLAMA_STREAM_BOUNDARY_EVERY, default 1 = the original per-layer behaviour.)
+    int boundary_every = 1;
+
+    // Same cycle split the madvise probe does (LLAMA_LAYER_CHUNKS_PROFILE=1), so the
+    // two engines' numbers are directly comparable:
+    //   scan  = the scheduler walks the group's nodes calling us for each one
+    //   group = that group computes and synchronizes (includes the slot wait)
+    bool     profile       = false;
+    int64_t  t_ask_us      = 0;
+    int64_t  t_prev_end_us = 0;
+    uint64_t n_cycle       = 0;
+    uint64_t n_cb          = 0;
+    double   scan_ms       = 0.0;
+    double   group_ms      = 0.0;
+    double   cb_ms         = 0.0;
+};
+
+// A streamed layer's weights arrive in a ring slot while the graph is already
+// running, so the compute has to stop at the first node that reads them. The
+// scheduler's eval callback is that stopping point: returning true from the ask call
+// ends the current compute group *before* this node, and the groups are synchronized,
+// so waiting here waits with nothing else in flight.
+bool llama_context::eval_cb_layer_ring(ggml_tensor * t, bool ask, void * user_data) {
+    auto * ctx    = static_cast<llama_context *>(user_data);
+    auto * stream = ctx->model.get_stream();
+    auto * d      = ctx->ring_offload.get();
+
+    const int64_t t_enter = (d != nullptr && d->profile) ? ggml_time_us() : 0;
+
+    int32_t pos = -1;
+    if (stream != nullptr && d != nullptr) {
+        const auto it = d->node_pos.find(t);
+        if (it != d->node_pos.end()) {
+            pos = it->second;
+        }
+    }
+
+    if (ask) {
+        if (pos >= 0) {
+            // The compute group that runs next is [b_{pos-1}, b_pos], which reads
+            // plan[pos-1] -- NOT plan[pos]. Waiting for plan[pos] here would hold two
+            // groups at once (plan[pos-1] is only released at the matching !ask below,
+            // after this group computes), and with the fixed grid slot = group %
+            // n_slots those two groups can land in the SAME slot when a skip set makes
+            // plan[pos] == plan[pos-1] + n_slots. Wait for the group about to be read.
+            if (d != nullptr && d->profile) {
+                d->t_ask_us = ggml_time_us();
+            }
+            if (pos >= 1) {
+                stream->wait_ready(ctx->stream_consumer, (uint32_t) d->plan[(size_t) (pos - 1)]);
+            }
+        }
+        // true here means "end the current compute group before this node", which is
+        // wanted only at a layer boundary; elsewhere it must stay false or the graph
+        // would be cut at every node
+        const bool need_boundary = pos >= 0;
+        const bool user_need = ctx->cparams.cb_eval != nullptr && ctx->cparams.cb_eval(t, ask, ctx->cparams.cb_eval_user_data);
+        const bool ret = need_boundary || user_need;
+        if (d != nullptr && d->profile) {
+            d->cb_ms += (ggml_time_us() - t_enter) / 1000.0;
+            d->n_cb++;
+        }
+        return ret;
+    }
+
+    // !ask runs after the group ending at this boundary node has been computed. That
+    // group holds the tail of the previous layer (the nodes after its own boundary),
+    // so only now is its slot free. Releasing it at the next ask would be too early:
+    // the scheduler finds a group's end before computing it, so those nodes have not
+    // run yet at that point.
+    const int64_t t_now = (d != nullptr && d->profile) ? ggml_time_us() : 0;
+    if (d != nullptr && d->profile) {
+        if (d->t_prev_end_us != 0 && d->t_ask_us >= d->t_prev_end_us) {
+            d->scan_ms += (d->t_ask_us - d->t_prev_end_us) / 1000.0;
+        }
+        if (d->t_ask_us != 0 && t_now >= d->t_ask_us) {
+            d->group_ms += (t_now - d->t_ask_us) / 1000.0;
+            d->n_cycle++;
+        }
+    }
+
+    // The group ending here read plan[pos-1]; release its slot.
+    if (pos >= 1) {
+        stream->mark_done(ctx->stream_consumer, (uint32_t) d->plan[(size_t) (pos - 1)]);
+    }
+    // The final group [b_{n-1}, end] reads plan[n-1] and has no boundary of its own to
+    // wait at, so wait for it now that plan[n-2] is released. With only one group
+    // (pos == 0) it is the first AND last boundary, so plan[0] is waited here.
+    if (pos == (int32_t) d->plan.size() - 1) {
+        stream->wait_ready(ctx->stream_consumer, (uint32_t) d->plan[(size_t) pos]);
+    }
+
+    const bool ret = ctx->cparams.cb_eval != nullptr
+        ? ctx->cparams.cb_eval(t, ask, ctx->cparams.cb_eval_user_data)
+        : true;
+
+    if (d != nullptr && d->profile) {
+        const int64_t t_exit = ggml_time_us();
+        d->cb_ms += (t_exit - t_enter) / 1000.0;
+        d->n_cb++;
+        d->t_prev_end_us = t_exit;
+        if (d->n_cycle > 0 && d->n_cycle % 256 == 0) {
+            const double nc  = (double) d->n_cycle;
+            const double sc  = d->scan_ms  / nc;
+            const double gr  = d->group_ms / nc;
+            const double tot = sc + gr;
+            LLAMA_LOG_INFO("%s: ring cycle over %llu cycles, %.1f ms per layer:\n"
+                           "%s:   switch / scheduler-scan   %7.2f ms (%3.0f%%)  (our handler %.2f ms over %llu calls)\n"
+                           "%s:   compute + sync + wait     %7.2f ms (%3.0f%%)\n",
+                           __func__, (unsigned long long) d->n_cycle, tot,
+                           __func__, sc, tot > 0.0 ? 100.0 * sc / tot : 0.0,
+                           d->cb_ms / nc, (unsigned long long) (d->n_cb / (uint64_t) nc),
+                           __func__, gr, tot > 0.0 ? 100.0 * gr / tot : 0.0);
+        }
+    }
+    return ret;
+}
+
+void llama_context::setup_layer_ring_stream() {
+    llama_stream * stream = model.get_stream();
+    auto * res = gf_res_prev.get();
+    auto * gf  = res->get_gf();
+    if (stream == nullptr || !stream->enabled() || gf == nullptr || stream_consumer < 0) {
+        return;
+    }
+
+    const int n_nodes = ggml_graph_n_nodes(gf);
+
+    // The plan is what the graph reads, not what a mask says it should. A skipped
+    // layer's ops are never built, so its weights are consumed nowhere and it simply
+    // does not appear; MTP and partial-layer graphs fall out the same way.
+    std::unordered_map<int32_t, int32_t> first_use; // layer -> node index of its first weight consumer
+    for (int i = 0; i < n_nodes; ++i) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (node->src[j] == nullptr) {
+                continue;
+            }
+            const int32_t il = stream->layer_of(node->src[j]);
+            if (il >= 0) {
+                first_use.emplace(il, i);
+            }
+        }
+    }
+    if (first_use.empty()) {
+        // reads nothing: declare that, so this consumer does not hold the ring's
+        // groups hostage while it computes
+        stream->set_plan(stream_consumer, {});
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        return; // this graph reads none of the streamed weights
+    }
+
+    if (!ring_offload) {
+        ring_offload = std::make_unique<llama_layer_ring_offload>();
+    }
+    auto * d = ring_offload.get();
+    d->profile = getenv("LLAMA_LAYER_CHUNKS_PROFILE") != nullptr;
+    // LLAMA_STREAM_BOUNDARY_EVERY: coarser sync points, same per-layer slots.
+    // A group's boundary fires BEFORE that group computes, so at boundary pos the
+    // previous K layers are still resident and unreleased; the reader can only reach
+    // pos - K - 1 + n_slots, and the group needs up to pos + K - 1. That gives 2K <=
+    // n_slots -- anything larger deadlocks, which is why this is clamped rather than
+    // trusted (a K > n_slots/2 run hangs on the first boundary, it does not crash).
+    d->boundary_every = 1;
+    if (const char * be = getenv("LLAMA_STREAM_BOUNDARY_EVERY")) {
+        const int v = atoi(be);
+        if (v != 1) throw std::invalid_argument("ring A requires boundary_every=1");
+        if (v >= 1) {
+            d->boundary_every = std::min(v, std::max(1, stream->n_slots() / 2));
+        }
+    }
+    d->plan.clear();
+    d->node_pos.clear();
+    // One sync point per stream group: the boundary is the first weight consumer of
+    // the group's lowest layer the graph reads, so the whole group is resident before
+    // any of its layers computes. The stream maps the representative back to the
+    // group, so the rest of this function is unchanged.
+    {
+        const int32_t chunk = stream->chunk_layers();
+        std::unordered_map<int32_t, int32_t> group_rep; // group -> lowest layer read in it
+        std::vector<int32_t> read_layers;
+        read_layers.reserve(first_use.size());
+        for (const auto & e : first_use) {
+            const int32_t g = e.first / chunk;
+            const auto it = group_rep.find(g);
+            if (it == group_rep.end() || e.first < it->second) {
+                group_rep[g] = e.first;
+            }
+            read_layers.push_back(e.first);
+        }
+        for (const auto & e : group_rep) {
+            d->plan.push_back(e.second);
+        }
+        std::sort(d->plan.begin(), d->plan.end());
+        // the ring needs the full set of layers this graph reads: groups outside it
+        // are skipped by this consumer and must not hold their slots
+        stream->set_plan(stream_consumer, read_layers);
+        if (getenv("RING_DBG")) {
+            std::string ls;
+            std::sort(read_layers.begin(), read_layers.end());
+            for (int32_t x : read_layers) ls += std::to_string(x) + ",";
+            fprintf(stderr, "RING_PLAN cid=%d layers=%s\n", stream_consumer, ls.c_str());
+        }
+    }
+    d->boundaries.assign(d->plan.size(), nullptr);
+
+    // Every layer needs a boundary or the compute would read whatever happens to be
+    // in its slot. The weight consumer found above is one by construction, so it is
+    // the guarantee. The layer's input node is earlier (it is the norm that runs
+    // before the first matmul) and therefore cheaper to wait at, but only a handful
+    // of arch graphs record t_layer_inp, so it is an optimisation, not the plan.
+    int n_from_input = 0;
+    for (size_t k = 0; k < d->plan.size(); ++k) {
+        // only every boundary_every-th layer gets a sync point; the rest ride along in
+        // the current group (their slots are guaranteed resident by the lookahead)
+        if ((int) k % d->boundary_every != 0) {
+            continue;
+        }
+        const int32_t il = d->plan[k];
+        ggml_tensor * best = ggml_graph_node(gf, first_use[il]);
+        ggml_tensor * h_in = res->get_layer_inp(il);
+        if (h_in != nullptr) {
+            for (int i = 0; i < n_nodes && i <= first_use[il]; ++i) {
+                ggml_tensor * node = ggml_graph_node(gf, i);
+                bool hit = false;
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (node->src[j] == h_in) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) {
+                    best = node;
+                    n_from_input++;
+                    break;
+                }
+            }
+        }
+        d->boundaries[k] = best;
+        const auto prev = d->node_pos.emplace(best, (int32_t) k);
+        if (!prev.second) {
+            LLAMA_LOG_ERROR("%s: layers %d and %d share boundary node %s; the ring cannot tell them apart\n",
+                            __func__, d->plan[(size_t) prev.first->second], il, ggml_get_name(best));
+            throw std::runtime_error("duplicate ring graph boundary");
+        }
+    }
+
+    ggml_backend_sched_set_eval_callback(sched.get(), eval_cb_layer_ring, this);
+
+    LLAMA_LOG_INFO("%s: ring streaming active: %zu groups of <= %d layers, %d boundaries from the layer input, %d from a weight\n",
+                   __func__, d->plan.size(), stream->chunk_layers(), n_from_input, (int) d->plan.size() - n_from_input);
+}
+
+// Compute per-chunk boundaries from the current graph and install the eval callback.
+// Called after the graph is built; must be called again whenever the graph is rebuilt.
+// Fallback (no layer-chunks / invalid config): install the user callback unchanged.
 llama_context::~llama_context() {
+    if (stream_consumer >= 0) {
+        model.get_stream()->end_compute(stream_consumer);
+        model.get_stream()->detach_consumer(stream_consumer);
+        stream_consumer = -1;
+    }
     if (cparams.layer_chunks > 0) {
         const auto * d = lc_offload.get();
         fprintf(stderr,
@@ -1573,8 +1854,18 @@ void llama_context::set_resident_layers(const std::vector<int32_t> & resident_la
         }
     }
 
-    if (cparams.layer_chunks <= 0 || n_resident == 0) {
-        // empty resident -> legacy all-stream behavior; the offload mask changes -> rebuild
+    // In ring mode skip the model-level madvise: the streamed layers live in the
+    // ring's slots, not in the mmap the advice touches, and the model (and so its
+    // mappings) is now shared by every decode context -- several ConFLayer optimizers
+    // calling madvise on the same mappings would just overwrite each other.
+    if (cparams.layer_chunks <= 0 || n_resident == 0 || stream_ring) {
+        // empty resident -> legacy all-stream behavior; the offload mask changes -> rebuild.
+        //
+        // In ring mode the advice is skipped on purpose: the layer weights live in the
+        // ring's slots, not in the mmap the advice would touch, and the model (and so
+        // its mappings) is now shared by every decode context -- four ConFLayer
+        // optimizers calling madvise on the same mappings would just overwrite each
+        // other. The resident mask is still recorded for the callers that read it.
         sched_need_reserve = true;
         return;
     }
@@ -1769,7 +2060,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // already-built graph. Install the layer callback here as well;
         // otherwise --layer-chunks is silently inactive for every reused
         // graph even though the request parameter is set.
-        setup_layer_chunk_offload();
+        if (stream_ring) setup_layer_ring_stream(); else setup_layer_chunk_offload();
 
         n_reused++;
     } else {
@@ -1791,7 +2082,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         // install the scheduler eval callback (per-chunk weight offload, or the
         // user callback unchanged when --layer-chunks is inactive)
-        setup_layer_chunk_offload();
+        if (stream_ring) setup_layer_ring_stream(); else setup_layer_chunk_offload();
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
@@ -1810,7 +2101,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    ggml_status status;
+    auto * stream = stream_ring ? model.get_stream() : nullptr;
+    try {
+        if (stream) stream->begin_compute(stream_consumer);
+        status = graph_compute(res->get_gf(), ubatch.n_tokens);
+    } catch (const std::exception & e) {
+        if (stream) stream->end_compute(stream_consumer);
+        LLAMA_LOG_ERROR("ring compute failed: %s\n", e.what());
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
+    if (stream) stream->end_compute(stream_consumer);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2298,6 +2600,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+    if (stream_ring && stream_consumer < 0) return -1;
     // MTP hook batches carry both token (next-token id) and embd (h_nextn row),
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
@@ -2583,7 +2886,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 active.push_back(il);
             }
         }
-        if (n_rounds > 0 && !active.empty()) {
+        if (n_rounds > 0 && !active.empty() && !stream_ring) {
             // Phase 1: evict the stream set (everything but the resident layers). With
             // MADV_PAGEOUT:
             // - file-backed (mmap) pages are evicted, reloaded on demand
@@ -2630,7 +2933,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
         // (a full-weight PTE walk per token). Kept for multi-token ubatches
         // (prefill), where it bounds the footprint between ubatches.
         // MADV_COLD keeps pages resident; skip the pass there (see pre-decode).
-        if (n_rounds > 0 && !active.empty() && ubatch.n_tokens > 1 && llama_layer_chunk_evict_advice() != MADV_COLD) {
+        if (n_rounds > 0 && !active.empty() && !stream_ring && ubatch.n_tokens > 1 && llama_layer_chunk_evict_advice() != MADV_COLD) {
             if (!has_resident) {
                 model.madvise_all_weights(llama_layer_chunk_evict_advice());
             } else {
@@ -3246,7 +3549,14 @@ llm_graph_params llama_context::graph_params(
 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
-                   bool   batched) {
+                int32_t   tokens) {
+    const bool batched = tokens > 1;
+    const bool gated_cpu_decode = stream_ring && cparams.layer_chunks > 0 && backend_cpu != nullptr;
+    struct metadata_guard {
+        bool enabled;
+        ~metadata_guard() { if (enabled) ggml_cpu_rag_graph_metadata(nullptr, 0); }
+    } metadata{gated_cpu_decode};
+    if (gated_cpu_decode) ggml_cpu_rag_graph_metadata(this, tokens);
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
@@ -3261,6 +3571,28 @@ ggml_status llama_context::graph_compute(
     // set the number of threads for all the backends
     for (const auto & set_n_threads_fn : set_n_threads_fns) {
         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+    }
+
+    // Explicit CPU device selection can create a model CPU backend as well as
+    // the fallback backend_cpu. The scheduler may execute either one.
+    // Override only this context's CPU instances, never its non-CPU backends.
+    struct cpu_thread_restore {
+        std::vector<ggml_backend_t> backends;
+        int threads = 0;
+        ~cpu_thread_restore() {
+            for (auto * backend : backends) ggml_backend_cpu_set_n_threads(backend, threads);
+        }
+    } restore;
+    const int verify_threads = gated_cpu_decode && batched ? ggml_cpu_rag_verify_threads(this) : 0;
+    if (verify_threads && verify_threads != n_threads) {
+        restore.threads = n_threads;
+        restore.backends.reserve(backends.size());
+        for (const auto & backend : backends) {
+            if (ggml_backend_is_cpu(backend.get())) {
+                restore.backends.push_back(backend.get());
+                ggml_backend_cpu_set_n_threads(backend.get(), verify_threads);
+            }
+        }
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
@@ -5135,4 +5467,10 @@ void llama_context_visit_memory_regions(const struct llama_context * ctx, llama_
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+void llama_get_stream_stats(const llama_context * ctx, llama_stream_stats * out) {
+    if (!out) return;
+    *out = {};
+    if (ctx && ctx->get_model().get_stream()) ctx->get_model().get_stream()->get_stats(out);
 }

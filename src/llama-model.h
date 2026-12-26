@@ -19,6 +19,7 @@
 struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
+class llama_stream;
 
 // available models
 enum llm_type {
@@ -662,6 +663,7 @@ struct llama_model {
 
     ggml_backend_buffer_type_t select_buft(int il) const;
 
+    llama_stream * get_stream() const;
     bool has_tensor_overrides() const;
 
     const struct ggml_tensor * get_tensor(const char * name) const;
@@ -766,6 +768,7 @@ struct llama_model_base : public llama_model {
     void load_stats  (llama_model_loader & ml) override;
     void load_hparams(llama_model_loader & ml) override;
     void load_vocab  (llama_model_loader & ml) override;
+    bool setup_layer_stream(llama_model_loader & ml);
     bool load_tensors(llama_model_loader & ml) override;
 
     // model must define these

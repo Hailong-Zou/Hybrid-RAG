@@ -54,6 +54,12 @@ add_library(${TARGET}
     server-rag.h
     server-rag-executors.cpp
     server-rag-executors.h
+    server-agentic-core.cpp
+    server-agentic-core.h
+    server-agentic-workflow.cpp
+    server-agentic-workflow.h
+    server-agentic-rag.cpp
+    server-agentic-rag.h
 )
 set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 

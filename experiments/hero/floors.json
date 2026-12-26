@@ -1,0 +1,62 @@
+{
+  "C": {
+    "qwen3-embedding-0.6b": {
+      "model_sha256": "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439",
+      "load_peak_drop_B": 593961216,
+      "extra_uncertainty_B": 100000000,
+      "layer_chunks": 0,
+      "parallel_requests": 1
+    },
+    "qwen3-planner-1.7b": {
+      "model_sha256": "c876f159707a4e4f70e045106c69db15bfc935a4981706fd4f65c6e7ea1e81c5",
+      "load_peak_drop_B": 1386204775,
+      "extra_uncertainty_B": 180809319,
+      "layer_chunks": 0,
+      "parallel_requests": 1
+    },
+    "qwen3-4b": {
+      "model_sha256": "92f4a83cdfe691b216a949f915e47f35f0ed85b833aa03490c719160ac5cdf7a",
+      "load_peak_drop_B": 1777492992,
+      "extra_uncertainty_B": 231846912,
+      "layer_chunks": 9,
+      "parallel_requests": 1
+    },
+    "qwen3-reranker-0.6b": {
+      "model_sha256": "24e50aa879621a78fedc0cff3a2d3803521bfe28215378da365dde5ae370381e",
+      "load_peak_drop_B": 1461020058,
+      "extra_uncertainty_B": 190567834,
+      "layer_chunks": 0,
+      "parallel_requests": 2
+    }
+  },
+  "E": {
+    "qwen3-embedding-0.6b": {
+      "model_sha256": "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439",
+      "load_peak_drop_B": 593961216,
+      "extra_uncertainty_B": 100000000,
+      "layer_chunks": 0,
+      "parallel_requests": 1
+    },
+    "qwen3-planner-1.7b": {
+      "model_sha256": "c876f159707a4e4f70e045106c69db15bfc935a4981706fd4f65c6e7ea1e81c5",
+      "load_peak_drop_B": 1386204775,
+      "extra_uncertainty_B": 180809319,
+      "layer_chunks": 0,
+      "parallel_requests": 1
+    },
+    "qwen3-4b": {
+      "model_sha256": "92f4a83cdfe691b216a949f915e47f35f0ed85b833aa03490c719160ac5cdf7a",
+      "load_peak_drop_B": 1777492992,
+      "extra_uncertainty_B": 231846912,
+      "layer_chunks": 9,
+      "parallel_requests": 1
+    },
+    "qwen3-reranker-0.6b": {
+      "model_sha256": "24e50aa879621a78fedc0cff3a2d3803521bfe28215378da365dde5ae370381e",
+      "load_peak_drop_B": 1461020058,
+      "extra_uncertainty_B": 190567834,
+      "layer_chunks": 0,
+      "parallel_requests": 2
+    }
+  }
+}

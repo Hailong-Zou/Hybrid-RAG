@@ -13,3 +13,4 @@ ggml-common.h
 !rag/validate_aux_npu_models.sh
 !rag/validate_aux_npu_models_device.sh
 !rag/validate_aux_npu_models.py
+!hero/

@@ -4,6 +4,7 @@
 #include <memory>
 #include <vector>
 #include <cstdio>
+#include <string>
 
 struct llama_file;
 struct llama_mmap;
@@ -18,6 +19,7 @@ struct llama_file {
     llama_file(FILE * file);
     ~llama_file();
 
+    std::string path() const;
     size_t tell() const;
     size_t size() const;
 

@@ -1,6 +1,9 @@
+#include "generation-d1-scope.h"
 #include "server-context.h"
 #include "server-generation-handoff.h"
 #include "server-generation-executor.h"
+#include "server-decode-job.h"
+#include "server-init-job.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-http.h"
@@ -20,12 +23,14 @@
 #include "mtmd-helper.h"
 #include "../../src/llama-ext.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
 #include <exception>
 #include <future>
+#include <thread>
 #include <memory>
 #include <filesystem>
 #include <utility>
@@ -58,6 +63,17 @@
 #endif
 
 using json = nlohmann::ordered_json;
+
+static void pipeline_trace(const char * event, int slot, int task, const void * context, uint64_t batch = 0) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("LLAMA_PIPELINE_EXEC_TRACE");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    if (enabled) {
+        std::fprintf(stderr, "PIPE_EXEC event=%s mono_us=%lld slot=%d task=%d context=%p batch=%llu candidate=-1\n",
+                event, (long long) ggml_time_us(), slot, task, context, (unsigned long long) batch);
+    }
+}
 
 
 struct physical_map_region {
@@ -323,6 +339,7 @@ enum slot_state {
     SLOT_STATE_PROCESSING_PROMPT,
     SLOT_STATE_DONE_PROMPT,
     SLOT_STATE_GENERATING,
+    SLOT_STATE_CPU_INIT,
 };
 
 struct server_slot; // forward declaration
@@ -486,8 +503,23 @@ struct server_slot {
     // replaces request-local state while retaining the expensive CPU
     // Context between successive handoffs. The main slot Context remains
     // Prompt-only.
-    std::unique_ptr<server_generation_decode_executor>
+    std::shared_ptr<server_generation_decode_executor>
             generation_decode_executor;
+    std::unique_ptr<server_decode_job<server_generation_decode_executor>> decode_job;
+    bool decode_job_pending() const { return decode_job && decode_job->pending(); }
+    using init_job_type = server_init_job<server_generation_decode_executor, server_generation_handoff>;
+    std::unique_ptr<init_job_type> cpu_init_job;
+    uint64_t cpu_init_handle = 0, cpu_init_order = 0;
+    int cpu_init_task = -1;
+    bool cpu_init_pending() const { return cpu_init_job && cpu_init_job->pending(); }
+    bool decode_release_pending = false;
+    void drain_decode_job() {
+        if (cpu_init_job) cpu_init_job->cancel_and_drain();
+        const bool pending = decode_job_pending();
+        if (pending) pipeline_trace("CPU_DRAIN_BEGIN", id, task ? task->id : -1, ctx_tgt);
+        if (decode_job) decode_job->cancel_and_drain();
+        if (pending) pipeline_trace("CPU_DRAIN_END", id, task ? task->id : -1, ctx_tgt);
+    }
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
@@ -566,6 +598,9 @@ struct server_slot {
     std::vector<int32_t> n_accepted_per_pos; // Accepted tokens per draft position
 
     void reset() {
+        if (decode_job_pending() || cpu_init_pending()) throw std::logic_error("Cannot reset an in-flight CPU slot");
+        drain_decode_job();
+        decode_release_pending = false;
         SLT_DBG(*this, "%s", "\n");
 
         n_prompt_tokens_cache = 0;
@@ -754,8 +789,21 @@ struct server_slot {
     }
 
     void release() {
+        if (cpu_init_pending()) {
+            cpu_init_job->cancel();
+            decode_release_pending = true;
+            return;
+        }
+        if (decode_job_pending()) {
+            pipeline_trace(decode_release_pending ? "CPU_CANCEL_DUPLICATE" : "CPU_CANCEL_PENDING",
+                    id, task ? task->id : -1, ctx_tgt);
+            decode_job->cancel();
+            decode_release_pending = true;
+            return;
+        }
         if (is_processing()) {
             GGML_ASSERT(task);
+            pipeline_trace("SLOT_RELEASE", id, task->id, ctx_tgt);
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
@@ -1139,6 +1187,9 @@ public:
 
     server_queue    queue_tasks;
     server_response queue_results;
+    std::atomic<bool> shutdown_requested{false};
+    bool shutdown_draining = false;
+    bool shutdown_complete = false;
 
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
@@ -1150,7 +1201,7 @@ public:
     }
 
     ~server_context_impl() {
-        if (!sleeping) {
+        if (!sleeping && !shutdown_complete) {
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
             destroy();
@@ -1170,14 +1221,126 @@ private:
     // Generation Decode executors. Executors hold non-owning references.
     common_init_result_ptr generation_decode_init_cpu;
     llama_model * generation_decode_model_cpu = nullptr;
+    llama_model * decode_model_for_slot(int id) const {
+        // Every decode slot uses the same CPU model: they are consumers of one shared
+        // ring, not owners of one ring each.
+        (void) id;
+        return generation_decode_model_cpu;
+    }
 
     static constexpr std::size_t
             MAX_STORED_GENERATION_HANDOFFS = 64;
 
     std::unordered_map<
             std::uint64_t,
-            std::unique_ptr<server_generation_handoff>>
+            std::shared_ptr<server_generation_handoff>>
             generation_handoffs;
+
+    std::set<uint64_t> cpu_init_reserved_handles;
+    bool cpu_init_running = false; // main-loop only; includes ready but uncollected work
+    uint64_t cpu_init_sequence = 0;
+
+    static bool async_cpu_init_enabled() {
+        const char * value = std::getenv("LLAMA_RAG_ASYNC_CPU_INIT");
+        if (!value || std::strcmp(value, "0") == 0) return false;
+        if (std::strcmp(value, "1") == 0) return true;
+        throw std::invalid_argument("LLAMA_RAG_ASYNC_CPU_INIT must be 0 or 1");
+    }
+
+    void queue_cpu_init(server_slot & slot, llama_model * model,
+                        llama_context_params context_params,
+                        std::shared_ptr<const server_generation_handoff> handoff,
+                        uint64_t handle = 0, bool reclaim_control = false) {
+        if (!slot.cpu_init_job) slot.cpu_init_job = std::make_unique<server_slot::init_job_type>();
+        if (slot.decode_job_pending()) throw std::logic_error("Init overlaps own decode job");
+        if (handle && !cpu_init_reserved_handles.insert(handle).second)
+            throw std::logic_error("Generation handoff already reserved for initialization");
+        const auto previous = std::move(slot.generation_decode_executor);
+        const auto conflayer = params_base.conflayer;
+        const auto max_skip = params_base.conflayer_max_skip_layers;
+        const auto ngram = params_base.conflayer_ngram_spec;
+        const int id = slot.id, task = slot.task->id;
+        slot.cpu_init_handle = handle;
+        slot.cpu_init_task = task;
+        slot.cpu_init_order = ++cpu_init_sequence;
+        try {
+            slot.cpu_init_job->queue(
+                [previous, model, context_params, conflayer, max_skip, ngram, reclaim_control]() {
+                    if (previous) return previous;
+                    return std::make_shared<server_generation_decode_executor>(
+                            model, context_params, 0, conflayer, max_skip, ngram, reclaim_control);
+                }, std::move(handoff),
+                [id, task](const char * event, uint64_t generation) {
+                    pipeline_trace(event, id, task, nullptr, generation);
+                }, [] { ggml_cpu_rag_graph_notify_cancel(); });
+        } catch (...) {
+            cpu_init_reserved_handles.erase(handle);
+            slot.generation_decode_executor = previous;
+            throw;
+        }
+        slot.state = SLOT_STATE_CPU_INIT;
+        n_empty_consecutive = 0;
+    }
+
+    void collect_cpu_initializations(bool shutting_down = false) {
+        for (auto & slot : slots) {
+            if (!slot.cpu_init_pending()) continue;
+            auto result = slot.cpu_init_job->poll(cpu_init_running);
+            if (!result) continue;
+            const auto handle = slot.cpu_init_handle;
+            cpu_init_reserved_handles.erase(handle);
+            const bool stale = !slot.cpu_init_job->current(*result) || !slot.task ||
+                    slot.task->id != slot.cpu_init_task || slot.state != SLOT_STATE_CPU_INIT;
+            if (shutting_down || slot.decode_release_pending || stale) {
+                // The future has been joined. It is now safe to destroy its owner.
+                result->owner.reset();
+                pipeline_trace("INIT_DRAIN_DONE", slot.id, slot.task ? slot.task->id : -1,
+                        nullptr, result->generation);
+                slot.release();
+                continue;
+            }
+            if (result->error) {
+                std::string message = "CPU initialization failed";
+                try { std::rethrow_exception(result->error); }
+                catch (const std::exception & e) { message += ": " + std::string(e.what()); }
+                catch (...) { message += ": unknown exception"; }
+                result->owner.reset();
+                send_error(slot, message, ERROR_TYPE_SERVER);
+                slot.release();
+                continue;
+            }
+            slot.generation_decode_executor = std::move(result->owner);
+            const char * keep = std::getenv("LLAMA_HANDOFF_REPLAY_KEEP");
+            if (handle && !(keep && std::strcmp(keep, "1") == 0)) generation_handoffs.erase(handle);
+            slot.generation_handoff.reset();
+            slot.state = SLOT_STATE_GENERATING;
+            pipeline_trace("INIT_PUBLISHED", slot.id, slot.task->id,
+                    slot.generation_decode_executor->context(), result->generation);
+            const char * trace = std::getenv("LLAMA_PIPELINE_EXEC_TRACE");
+            if (trace && std::strcmp(trace, "1") == 0) {
+                std::fprintf(stderr, "CPU_INIT_COLLECT slot=%d task=%d generation=%llu ready_us=%lld collect_us=%lld inflight=%d\n",
+                    slot.id, slot.task->id, (unsigned long long) result->generation,
+                    (long long) result->ready_us, (long long) server_slot::init_job_type::now_us(),
+                    (int) cpu_init_running);
+            }
+            log_memory_account("GEN_DECODE_BEGIN", slot.id, handle);
+            try { process_generation_token(slot, result->token, -1, false); }
+            catch (const std::exception & e) {
+                send_error(slot, e.what(), ERROR_TYPE_SERVER);
+                slot.release();
+            }
+        }
+    }
+
+    void start_next_cpu_initialization() {
+        if (cpu_init_running) return;
+        server_slot * next = nullptr;
+        for (auto & slot : slots) {
+            if (!slot.cpu_init_pending() || slot.decode_release_pending || slot.cpu_init_job->running()) continue;
+            if (!next || slot.cpu_init_order < next->cpu_init_order) next = &slot;
+        }
+        if (next) next->cpu_init_job->start(cpu_init_running);
+    }
 
     std::uint64_t next_generation_handoff_handle = 1;
 
@@ -1272,6 +1435,12 @@ private:
 
     void log_memory_account(const char * event, int slot_id = -1,
                             std::uint64_t handle = 0) const {
+        for (const auto & slot : slots) {
+            if (slot.decode_job_pending() || slot.cpu_init_pending()) {
+                pipeline_trace("CONTEXT_PROBE_DEFERRED", slot.id, -1, ctx_tgt);
+                return;
+            }
+        }
         const char * enabled = std::getenv("LLAMA_MEM_ACCOUNT");
         if (enabled == nullptr || std::strcmp(enabled, "1") != 0) {
             return;
@@ -1414,13 +1583,75 @@ private:
                 physical.range_mincore_calls[3], physical.range_mincore_failures[3]);
     }
 
+    void request_drained_shutdown() {
+        if (shutdown_requested.exchange(true)) return;
+        std::fprintf(stderr, "DRAIN_SHUTDOWN phase=QUIESCING mono_us=%lld\n", (long long) ggml_time_us());
+        queue_tasks.quiesce();
+        queue_results.quiesce("Model shutting down");
+        server_task wake(SERVER_TASK_TYPE_NEXT_RESPONSE);
+        wake.id = queue_tasks.get_new_id();
+        queue_tasks.post(std::move(wake), true);
+    }
+
+    void update_drained_shutdown() {
+        if (!shutdown_draining) {
+            ggml_cpu_rag_graph_shutdown();
+            shutdown_draining = true;
+            std::fprintf(stderr, "DRAIN_SHUTDOWN phase=DRAINING mono_us=%lld\n", (long long) ggml_time_us());
+            for (auto & slot : slots) if (slot.is_processing()) slot.release();
+        }
+        collect_cpu_initializations(true);
+        bool pending = false;
+        for (auto & slot : slots) {
+            if (slot.decode_job_pending()) {
+                if (auto result = slot.decode_job->poll()) {
+                    pipeline_trace("CPU_SHUTDOWN_COLLECTED", slot.id, slot.task ? slot.task->id : -1,
+                            ctx_tgt, result->id);
+                    if (result->error) {
+                        std::fprintf(stderr, "DRAIN_SHUTDOWN event=worker_exception mono_us=%lld job=%llu\n",
+                                (long long) ggml_time_us(), (unsigned long long) result->id);
+                    }
+                    slot.release();
+                }
+            }
+            pending = pending || slot.decode_job_pending() || slot.cpu_init_pending();
+        }
+        if (pending) {
+            server_task wake(SERVER_TASK_TYPE_NEXT_RESPONSE);
+            wake.id = queue_tasks.get_new_id();
+            queue_tasks.post(std::move(wake));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return;
+        }
+        std::fprintf(stderr, "DRAIN_SHUTDOWN event=JOBS_DRAINED mono_us=%lld\n", (long long) ggml_time_us());
+        queue_tasks.terminate();
+    }
+
+    void complete_drained_shutdown() {
+        if (!shutdown_requested || shutdown_complete) return;
+        for (const auto & slot : slots) {
+            if (slot.decode_job_pending() || slot.cpu_init_pending()) throw std::logic_error("Shutdown teardown before future collection");
+        }
+        std::fprintf(stderr, "DRAIN_SHUTDOWN phase=TEARDOWN mono_us=%lld\n", (long long) ggml_time_us());
+        if (!sleeping) destroy();
+        shutdown_complete = true;
+        std::fprintf(stderr, "DRAIN_SHUTDOWN phase=STOPPED mono_us=%lld\n", (long long) ggml_time_us());
+    }
+
     void destroy() {
+        pipeline_trace("MODEL_DESTROY_BEGIN", -1, -1, ctx_tgt);
+        for (auto & slot : slots) slot.drain_decode_job();
+        cpu_init_running = false;
+        cpu_init_reserved_handles.clear();
         log_memory_account("MODEL_UNLOAD_BEGIN");
         // Decode executors contain Contexts that reference the dedicated
         // CPU Decode model. Destroy every executor before releasing that
         // model.
         for (auto & slot : slots) {
+            pipeline_trace("CPU_EXECUTOR_FREE_BEGIN", slot.id, -1,
+                    slot.generation_decode_executor ? slot.generation_decode_executor->context() : nullptr);
             slot.generation_decode_executor.reset();
+            pipeline_trace("CPU_EXECUTOR_FREE_END", slot.id, -1, nullptr);
             slot.generation_handoff.reset();
         }
 
@@ -1433,10 +1664,13 @@ private:
         ctx_dft   = nullptr;
         model_dft = nullptr;
 
+        pipeline_trace("CPU_MODEL_FREE_BEGIN", -1, -1, generation_decode_model_cpu);
         generation_decode_model_cpu = nullptr;
         generation_decode_init_cpu.reset();
+        pipeline_trace("CPU_MODEL_FREE_END", -1, -1, nullptr);
 
         llama_init.reset();
+        pipeline_trace("PRODUCER_MODEL_FREE_END", -1, -1, nullptr);
 
         ctx_tgt = nullptr;
         model_tgt = nullptr;
@@ -1693,7 +1927,27 @@ private:
             // mmap-backed model; Decode-side ConFLayer streaming is controlled
             // separately by decode_context_params.layer_chunks.
             params_decode_cpu.layer_chunks = 0;
-            params_decode_cpu.no_mmap_prefetch = true;
+
+            const bool d1_conf = d1_flag(std::getenv("LLAMA_D1_CHILD_CONF"));
+            const bool d1_tree = d1_flag(std::getenv("LLAMA_D1_CHILD_TREE"));
+            const bool d1_ring = d1_flag(std::getenv("LLAMA_D1_CHILD_RING"));
+            if (d1_conf || d1_tree || d1_ring) {
+                if (params_base.layer_chunks != 9) throw std::invalid_argument("D1 requires nine groups");
+                // Prefill producer already initialized with unchanged params_target.
+                if (d1_conf) { params_base.conflayer = true; params_base.conflayer_max_skip_layers = 10; }
+                if (d1_tree) params_base.conflayer_ngram_spec = true;
+                SRV_INF("D1_CPU_ROUTE: conflayer=%d tree=%d ring=%d groups=%d\n",
+                        d1_conf, d1_tree, d1_ring, params_base.layer_chunks);
+            }
+            params_decode_cpu.stream_weights = d1_ring || llama_stream_engine_default() == LLAMA_STREAM_ENGINE_RING;
+            if (params_decode_cpu.stream_weights) params_decode_cpu.no_extra_bufts = true;
+            // Explicit Agentic Baseline opt-in only. Preserve all legacy and
+            // Constrained paths; ordinary CPU mmap prefetch is not layer paging.
+            const char * baseline_mmap = std::getenv("LLAMA_AGENTIC_BASELINE_MMAP");
+            params_decode_cpu.no_mmap_prefetch =
+                    params_base.no_mmap_prefetch || params_base.layer_chunks > 0 ||
+                    params_decode_cpu.stream_weights || baseline_mmap == nullptr ||
+                    std::strcmp(baseline_mmap, "1") != 0;
             // The CPU model is loaded model-only; no forward warmup is needed.
             params_decode_cpu.warmup = false;
 
@@ -1741,6 +1995,13 @@ private:
                     "from '%s'\n",
                     params_decode_cpu.model.path.c_str());
 
+            // One CPU model shared by every decode context: the ring holds one shared
+            // set of slots and the contexts are its consumers, so load the model ONCE
+            // and let llama_init_from_model attach a consumer per context.
+            if (params_decode_cpu.stream_weights) {
+                // (no per-slot model array any more; decode_model_for_slot returns the
+                //  single shared model)
+            }
             generation_decode_init_cpu =
                     common_init_from_params(
                             params_decode_cpu,
@@ -2348,7 +2609,8 @@ private:
             const auto handoff_it =
                     generation_handoffs.find(generation_handoff_handle);
 
-            if (handoff_it == generation_handoffs.end() ||
+            if (cpu_init_reserved_handles.count(generation_handoff_handle) ||
+                    handoff_it == generation_handoffs.end() ||
                     !handoff_it->second) {
                 send_error(
                         task,
@@ -2537,11 +2799,11 @@ private:
                 if (producer_backend == "npu") {
                     // Never restore an NPU-produced handoff into the
                     // HTP-backed Producer model.
-                    decode_model = generation_decode_model_cpu;
+                    decode_model = decode_model_for_slot(slot.id);
                 } else if (producer_backend == "cpu") {
                     decode_model =
                             generation_decode_model_cpu != nullptr
-                                ? generation_decode_model_cpu
+                                ? decode_model_for_slot(slot.id)
                                 : model_tgt;
                 } else {
                     throw std::runtime_error(
@@ -2756,7 +3018,8 @@ private:
                     auto run_shadow =
                             [&](const char * label,
                                 bool enable_ngram,
-                                bool enable_conflayer = true) {
+                                bool enable_conflayer = true,
+                                int mask_control = 0) {
                         const char * limit_env = std::getenv("LLAMA_NGRAM_DIAG_SHADOW_TOKENS");
                         const int limit = limit_env == nullptr ? 8 : std::atoi(limit_env);
                         if (limit < 1 || limit > 64) {
@@ -2785,6 +3048,13 @@ private:
                                         shadow_vocab,
                                         token);
                                 ++step) {
+                            if (mask_control != 0) {
+                                const std::vector<int32_t> mask = mask_control == 2
+                                        ? std::vector<int32_t>{17,25,27,29,31,32}
+                                        : (mask_control == 3 ? std::vector<int32_t>{20,21,22,23,31,32}
+                                                             : std::vector<int32_t>{});
+                                llama_set_layer_skip(executor.context(), mask.data(), mask.size());
+                            }
                             token =
                                     executor.decode_next(
                                             limit - step);
@@ -2835,6 +3105,19 @@ private:
                     const char * full_cpu = std::getenv("LLAMA_NGRAM_DIAG_SHADOW_FULL_CPU");
                     if (full_cpu != nullptr && std::strcmp(full_cpu, "1") == 0) {
                         run_shadow("FULL_CPU", false, false);
+                        const char * mask_control = std::getenv("LLAMA_DIAG_SHADOW_MASK_CONTROL");
+                        if (mask_control != nullptr && std::strcmp(mask_control, "1") == 0) {
+                            run_shadow("MASK_CONTROL", false, true, true);
+                        }
+                        const char * block_control = std::getenv("LLAMA_DIAG_SHADOW_BLOCK_CONTROL");
+                        if (block_control != nullptr && std::strcmp(block_control, "1") == 0) {
+                            run_shadow("RESTORE_BLOCK", false, true, 2);
+                            run_shadow("RESTORE_OTHERS", false, true, 3);
+                        }
+                        const char * tree_control = std::getenv("LLAMA_DIAG_TREE_NO_CONFLAYER");
+                        if (tree_control != nullptr && std::strcmp(tree_control, "1") == 0) {
+                            run_shadow("TREE_FULL_CPU", true, false);
+                        }
                     }
 
                     const auto seq_tokens =
@@ -2906,6 +3189,7 @@ private:
                         !(persistent_replay != nullptr &&
                           std::strcmp(persistent_replay, "1") == 0) &&
                         slot.generation_decode_executor) {
+                    slot.drain_decode_job();
                     slot.generation_decode_executor->reset();
                     slot.generation_decode_executor.reset();
 
@@ -2916,7 +3200,16 @@ private:
                             generation_handoff_handle);
                 }
 
+                if (async_cpu_init_enabled()) {
+                    const bool reclaim = slot.id == 0 && std::getenv("LLAMA_KV_ZERO_RECLAIM_CONTROL_SLOT0") &&
+                            std::strcmp(std::getenv("LLAMA_KV_ZERO_RECLAIM_CONTROL_SLOT0"), "1") == 0;
+                    queue_cpu_init(slot, decode_model, decode_context_params,
+                            generation_handoffs.at(generation_handoff_handle), generation_handoff_handle, reclaim);
+                    return true;
+                }
+
                 if (!slot.generation_decode_executor) {
+                    pipeline_trace("CPU_CONTEXT_INIT_BEGIN", slot.id, slot.task->id, nullptr);
                     slot.generation_decode_executor =
                             std::make_unique<
                                     server_generation_decode_executor>(
@@ -2928,16 +3221,20 @@ private:
                                         params_base.conflayer_ngram_spec,
                                         slot.id == 0 && std::getenv("LLAMA_KV_ZERO_RECLAIM_CONTROL_SLOT0") != nullptr &&
                                         std::strcmp(std::getenv("LLAMA_KV_ZERO_RECLAIM_CONTROL_SLOT0"), "1") == 0);
+                    pipeline_trace("CPU_CONTEXT_INIT_END", slot.id, slot.task->id, slot.generation_decode_executor->context());
                 }
 
                 log_memory_account("DECODE_CPU_CONTEXT_GRAPH_READY", slot.id, generation_handoff_handle);
                 // begin() validates and restores the sequence state,
                 // reconstructs the sampler, and samples the first token.
+                pipeline_trace("CPU_HANDOFF_RESTORE_BEGIN", slot.id, slot.task->id, slot.generation_decode_executor->context());
                 first_token =
                         slot.generation_decode_executor->begin(
                                 *stored_generation_handoff);
+                pipeline_trace("CPU_HANDOFF_RESTORE_END", slot.id, slot.task->id, slot.generation_decode_executor->context());
             } catch (const std::exception & e) {
                 if (slot.generation_decode_executor) {
+                    slot.drain_decode_job();
                     slot.generation_decode_executor->reset();
                 }
 
@@ -3030,6 +3327,9 @@ private:
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
+
+        pipeline_trace("CPU_OUTPUT_TOKEN", slot.id, slot.task->id,
+                slot.ctx_tgt, static_cast<uint64_t>(result.tok));
 
         slot.generated_text += token_str;
         if (slot.task->params.return_tokens) {
@@ -3251,6 +3551,12 @@ private:
         slot.i_batch = -1;
 
         const int64_t t_now = ggml_time_us();
+        if (std::getenv("LLAMA_RING_RUN_EVIDENCE")) {
+            fprintf(stderr, "RING_OUTPUT_TOKEN mono_us=%lld slot=%d task=%d handle=%llu index=%d token=%d\n",
+                    (long long) t_now, slot.id, slot.task->id,
+                    (unsigned long long) slot.task->params.generation_handoff_handle,
+                    slot.n_decoded, (int) token);
+        }
 
         slot.n_decoded += 1;
 
@@ -3696,6 +4002,10 @@ private:
     }
 
     void process_single_task(server_task && task) {
+        if (shutdown_requested && task.type != SERVER_TASK_TYPE_NEXT_RESPONSE) {
+            send_error(task, "Model shutting down");
+            return;
+        }
         switch (task.type) {
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:
@@ -3722,6 +4032,7 @@ private:
                     if (slot == nullptr) {
                         // if no slot is available, we defer this task for processing later
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
+                        pipeline_trace("SLOT_WAIT_ANY", task.id_slot, id_task, ctx_tgt);
                         queue_tasks.defer(std::move(task));
                         break;
                     }
@@ -3729,6 +4040,7 @@ private:
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
+                        pipeline_trace("SLOT_WAIT_BUSY", slot->id, id_task, ctx_tgt);
                         queue_tasks.defer(std::move(task));
                         break;
                     }
@@ -3781,6 +4093,7 @@ private:
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
+                            pipeline_trace("CPU_CANCEL_RECEIVED", slot.id, task.id_target, ctx_tgt);
                             slot.release();
                             break;
                         }
@@ -3792,6 +4105,27 @@ private:
                     res->id = task.id;
 
                     server_slot * slot = get_slot_by_cmpl_id(task.params.control_cmpl_id);
+                    const char * lifecycle_env = std::getenv("LLAMA_PIPELINE_LIFECYCLE_TEST");
+                    const bool lifecycle_test = lifecycle_env && std::strcmp(lifecycle_env, "1") == 0;
+                    if (lifecycle_test && task.params.control_action.rfind("test_", 0) == 0 &&
+                            task.params.control_cmpl_id.rfind("task:", 0) == 0) {
+                        const int target = std::stoi(task.params.control_cmpl_id.substr(5));
+                        for (auto & candidate : slots) {
+                            if (candidate.task && candidate.task->id == target) { slot = &candidate; break; }
+                        }
+                        if (slot && slot->decode_job_pending()) {
+                            pipeline_trace("CPU_TEST_CONTROL_RECEIVED", slot->id, target, ctx_tgt);
+                            if (task.params.control_action == "test_fail") {
+                                slot->decode_job->inject_failure_for_test();
+                            } else {
+                                send_error(*slot, "Test-requested CPU Decode cancellation");
+                                slot->release();
+                            }
+                            res->success = true;
+                            queue_results.send(std::move(res));
+                            break;
+                        }
+                    }
                     if (slot == nullptr) {
                         SRV_WRN("control %s on unknown completion id=%s, no live slot\n",
                                 task.params.control_action.c_str(), task.params.control_cmpl_id.c_str());
@@ -4032,6 +4366,7 @@ private:
 
     void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
         for (auto & slot : slots) {
+            if (slot.cpu_init_pending()) continue;
             try {
                 callback(slot);
             } catch (const std::exception & e) {
@@ -4044,6 +4379,7 @@ private:
 
     void iterate(std::vector<server_slot *> & slots, std::function<void(server_slot &)> callback) {
         for (auto & slot : slots) {
+            if (slot->cpu_init_pending()) continue;
             try {
                 callback(*slot);
             } catch (const std::exception & e) {
@@ -4094,6 +4430,10 @@ private:
 #endif
 
     void update_slots() {
+        if (shutdown_requested) {
+            update_drained_shutdown();
+            return;
+        }
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -4131,13 +4471,25 @@ private:
             }
         }
 
+        const uint64_t pipeline_batch_id = static_cast<uint64_t>(ggml_time_us());
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
             batch.render();
+            if (batch.size() > 0) pipeline_trace("PRODUCER_BATCH_ASSEMBLED", -1, -1, ctx_tgt, pipeline_batch_id);
+            if (batch.size() == 0) {
+                for (const auto & slot : slots) {
+                    if (slot.decode_job_pending() || slot.cpu_init_pending()) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        break;
+                    }
+                }
+            }
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
+            batch.clear();
+            return; // Released slots must not be read through the previous batch.
         }
 
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
@@ -4171,7 +4523,9 @@ private:
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch_view = batch.get_view(off, n_tokens);
+                pipeline_trace("PRODUCER_DECODE_CALL_BEGIN", -1, -1, ctx_tgt, pipeline_batch_id);
                 bool ok = decode(n_batch, off, batch_view);
+                pipeline_trace("PRODUCER_DECODE_CALL_END", -1, -1, ctx_tgt, pipeline_batch_id);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -4204,9 +4558,56 @@ private:
     }
 
     void pre_decode() {
+        collect_cpu_initializations();
+        start_next_cpu_initialization();
+        const char * nonblocking_env = std::getenv("LLAMA_PIPELINE_SINGLE_JOB_NONBLOCKING");
+        const char * dual_env = std::getenv("LLAMA_PIPELINE_TWO_JOB_NONBLOCKING");
+        const char * four_env = std::getenv("LLAMA_PIPELINE_FOUR_JOB_NONBLOCKING");
+        const bool four_nonblocking = four_env && std::strcmp(four_env, "1") == 0;
+        const bool dual_nonblocking = dual_env && std::strcmp(dual_env, "1") == 0;
+        const bool multi_nonblocking = four_nonblocking || dual_nonblocking;
+        const bool nonblocking = multi_nonblocking || (nonblocking_env && std::strcmp(nonblocking_env, "1") == 0);
+        const int job_limit = four_nonblocking ? 4 : dual_nonblocking ? 2 : 1;
+        if (nonblocking) {
+            for (auto & slot : slots) {
+                if (!slot.decode_job_pending()) continue;
+                if (auto result = slot.decode_job->poll()) {
+                    pipeline_trace("CPU_FUTURE_COLLECTED", slot.id, slot.task ? slot.task->id : -1, ctx_tgt, result->id);
+                    if (slot.decode_release_pending) {
+                        pipeline_trace("CPU_CANCEL_DRAINED", slot.id, slot.task ? slot.task->id : -1, ctx_tgt, result->id);
+                        slot.release();
+                        continue;
+                    }
+                    if (!slot.decode_job->current(*result)) {
+                        pipeline_trace("CPU_STALE_RESULT_DISCARDED", slot.id, -1, ctx_tgt, result->id);
+                        continue;
+                    }
+                    if (result->error) {
+                        if (multi_nonblocking) {
+                            std::string message = "CPU Decode job failed";
+                            try { std::rethrow_exception(result->error); }
+                            catch (const std::exception & e) { message += ": " + std::string(e.what()); }
+                            catch (...) { message += ": non-standard exception"; }
+                            send_error(slot, message, ERROR_TYPE_SERVER);
+                            slot.release();
+                            continue;
+                        }
+                        try { std::rethrow_exception(result->error); }
+                        catch (const std::exception &) { throw; }
+                        catch (...) {
+                            throw std::runtime_error("CPU Decode job returned a non-standard exception");
+                        }
+                    }
+                    pipeline_trace("CPU_RESULT_COLLECTED", slot.id, slot.task->id,
+                            slot.generation_decode_executor->context(), result->id);
+                    process_generation_token(slot, result->token, -1, false);
+                }
+            }
+        }
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
+            if (slot.decode_job_pending()) return;
             if (slot.generation_decode_executor &&
                     slot.generation_decode_executor->active()) {
                 // Independent Decode Contexts currently stop at capacity
@@ -4292,6 +4693,30 @@ private:
         // Each Decode Context is independent and owns its mutable KV/sampler
         // state. Launch their CPU evaluations concurrently, then serialize
         // only the lightweight response bookkeeping on the server loop.
+        if (nonblocking) {
+            int in_flight = 0;
+            for (const auto & slot : slots) in_flight += slot.decode_job_pending() ? 1 : 0;
+            if (in_flight < job_limit) {
+                for (auto & slot : slots) {
+                    if (in_flight >= job_limit) break;
+                    if (slot.decode_job_pending()) continue;
+                    if (slot.state != SLOT_STATE_GENERATING || !slot.generation_decode_executor ||
+                            !slot.generation_decode_executor->active()) continue;
+                    if (!slot.decode_job) slot.decode_job = std::make_unique<server_decode_job<server_generation_decode_executor>>();
+                    const int slot_id = slot.id, task_id = slot.task->id;
+                    const void * context = slot.generation_decode_executor->context();
+                    slot.decode_job->submit(slot.generation_decode_executor, slot.n_remaining,
+                            [slot_id, task_id, context](const char * event, uint64_t generation, uint64_t job_id) {
+                                pipeline_trace(event, slot_id, task_id, context, job_id);
+                                std::fprintf(stderr, "PIPE_JOB_ID mono_us=%lld event=%s slot=%d task=%d context=%p job=%llu generation=%llu\n",
+                                        (long long) ggml_time_us(), event, slot_id, task_id, context,
+                                        (unsigned long long) job_id, (unsigned long long) generation);
+                            });
+                    ++in_flight;
+                }
+            }
+        } else {
+
         std::vector<std::pair<
                 server_slot *,
                 std::future<llama_token>>> generation_decode_futures;
@@ -4303,11 +4728,13 @@ private:
                 return;
             }
 
+            pipeline_trace("CPU_JOB_CREATED", slot.id, slot.task->id, slot.generation_decode_executor->context());
             generation_decode_futures.emplace_back(
                     &slot,
                     std::async(
                             std::launch::async,
                             [&slot]() {
+                                pipeline_trace("CPU_JOB_START", slot.id, slot.task->id, slot.generation_decode_executor->context());
                                 const char * enabled = std::getenv("LLAMA_RAG_PARALLEL_DECODE");
                                 const char * trace_env = std::getenv("LLAMA_GEN_DECODE_TRACE");
                                 const bool trace = (enabled != nullptr && std::strcmp(enabled, "1") == 0) ||
@@ -4329,6 +4756,7 @@ private:
                                             static_cast<long long>(ggml_time_us()), slot.id,
                                             static_cast<const void *>(context), static_cast<int>(token));
                                 }
+                                pipeline_trace("CPU_RESULT_READY", slot.id, slot.task->id, slot.generation_decode_executor->context());
                                 return token;
                             }));
         });
@@ -4336,11 +4764,13 @@ private:
         for (auto & decode_future : generation_decode_futures) {
             server_slot & slot = *decode_future.first;
             const llama_token token = decode_future.second.get();
+            pipeline_trace("CPU_RESULT_COLLECTED", slot.id, slot.task->id, slot.generation_decode_executor->context());
             process_generation_token(
                     slot,
                     token,
                     -1,
                     false);
+        }
         }
 
         // track if given slot can be batched with slots already in the batch
@@ -4356,7 +4786,7 @@ private:
             }
 
             if (slot.generation_decode_executor &&
-                    slot.generation_decode_executor->active()) {
+                    (slot.decode_job_pending() || slot.generation_decode_executor->active())) {
                 // This slot is advanced above by its independent worker.
                 return;
             }
@@ -5410,6 +5840,25 @@ private:
                                 "failed to allocate a unique "
                                 "Generation handoff handle");
                     }
+                    const char * dump_dir = std::getenv("LLAMA_DIAG_HANDOFF_DUMP_DIR");
+                    if (dump_dir != nullptr && dump_dir[0] != '\0') {
+                        const auto & h = *inserted.first->second;
+                        const std::string base = std::string(dump_dir) + "/handoff-" + std::to_string(handle);
+                        if (std::filesystem::exists(base + ".json") || std::filesystem::exists(base + ".state")) {
+                            throw std::runtime_error("diagnostic handoff dump already exists");
+                        }
+                        std::ofstream state(base + ".state", std::ios::binary);
+                        state.write(reinterpret_cast<const char *>(h.sequence_state.data()), h.sequence_state.size());
+                        state.close();
+                        std::ofstream meta(base + ".json");
+                        meta << json{{"handle", handle}, {"slot", slot.id},
+                            {"prompt_tokens", h.prompt_tokens}, {"next_position", h.next_position},
+                            {"state_checksum", h.sequence_state_checksum}, {"logits_checksum", h.final_logits_checksum},
+                            {"final_logits", h.final_logits}, {"seed", h.sampling_params.seed},
+                            {"temperature", h.sampling_params.temp}}.dump();
+                        meta.close();
+                        if (!state || !meta) throw std::runtime_error("diagnostic handoff dump failed");
+                    }
 
                     const int64_t t_now = ggml_time_us();
 
@@ -5476,13 +5925,13 @@ private:
                     // The dedicated CPU Model is mandatory for the formal
                     // NPU Prefill -> CPU Decode route. Never fall back to
                     // the HTP-backed Producer Model.
-                    decode_model = generation_decode_model_cpu;
+                    decode_model = decode_model_for_slot(slot.id);
                 } else {
                     // CPU Prefill -> CPU Decode remains the permanent
                     // reference validation path.
                     decode_model =
                             generation_decode_model_cpu != nullptr
-                                ? generation_decode_model_cpu
+                                ? decode_model_for_slot(slot.id)
                                 : model_tgt;
                 }
 
@@ -5491,7 +5940,14 @@ private:
                             "Generation Decode model is unavailable");
                 }
 
+                if (async_cpu_init_enabled()) {
+                    std::shared_ptr<const server_generation_handoff> handoff(std::move(slot.generation_handoff));
+                    queue_cpu_init(slot, decode_model, decode_context_params, std::move(handoff));
+                    return;
+                }
+
                 if (!slot.generation_decode_executor) {
+                    pipeline_trace("CPU_CONTEXT_INIT_BEGIN", slot.id, slot.task->id, nullptr);
                     slot.generation_decode_executor =
                             std::make_unique<
                                     server_generation_decode_executor>(
@@ -5501,12 +5957,15 @@ private:
                                         params_base.conflayer,
                                         params_base.conflayer_max_skip_layers,
                                         params_base.conflayer_ngram_spec);
+                    pipeline_trace("CPU_CONTEXT_INIT_END", slot.id, slot.task->id, slot.generation_decode_executor->context());
                 }
 
                 log_memory_account("DECODE_CPU_CONTEXT_GRAPH_READY", slot.id);
+                pipeline_trace("CPU_HANDOFF_RESTORE_BEGIN", slot.id, slot.task->id, slot.generation_decode_executor->context());
                 const llama_token first_token =
                         slot.generation_decode_executor->begin(
                                 *slot.generation_handoff);
+                pipeline_trace("CPU_HANDOFF_RESTORE_END", slot.id, slot.task->id, slot.generation_decode_executor->context());
 
                 // begin() synchronously restores the sequence state and
                 // initializes the Decode-side sampler. Release the transport
@@ -5691,7 +6150,13 @@ void server_context::start_loop() {
 }
 
 void server_context::terminate() {
-    impl->queue_tasks.terminate();
+    const char * mode = std::getenv("LLAMA_PIPELINE_DRAIN_SHUTDOWN");
+    if (mode && std::strcmp(mode, "1") == 0) impl->request_drained_shutdown();
+    else impl->queue_tasks.terminate();
+}
+
+void server_context::complete_drained_shutdown() {
+    impl->complete_drained_shutdown();
 }
 
 llama_context * server_context::get_llama_context() const {
@@ -6458,7 +6923,24 @@ void server_routes::init_routes() {
             res->error(format_error_response("missing completion id", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        if (action != "reasoning_end") {
+        const char * lifecycle_env = std::getenv("LLAMA_PIPELINE_LIFECYCLE_TEST");
+        const bool lifecycle_action = lifecycle_env && std::strcmp(lifecycle_env, "1") == 0 &&
+                (action == "test_cancel" || action == "test_reset" || action == "test_fail");
+        if (lifecycle_action && cmpl_id.rfind("task:", 0) != 0) {
+            res->error(format_error_response("test control requires task id", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (lifecycle_action) {
+            try {
+                const auto target = cmpl_id.substr(5);
+                if (std::to_string(std::stoi(target)) != target)
+                    throw std::invalid_argument("invalid task id");
+            } catch (const std::exception &) {
+                res->error(format_error_response("invalid test task id", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+        if (action != "reasoning_end" && !lifecycle_action) {
             res->error(format_error_response("unknown control action", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }

@@ -4381,6 +4381,16 @@ static bool try_fuse_node(const ggml_hexagon_session * sess, const ggml_cgraph *
 
 static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
+    static const bool pipeline_trace_enabled = [] {
+        const char * value = getenv("LLAMA_PIPELINE_EXEC_TRACE");
+        return value != nullptr && strcmp(value, "1") == 0;
+    }();
+    static std::atomic<uint64_t> pipeline_next_graph{1};
+    const uint64_t pipeline_graph = pipeline_trace_enabled ? pipeline_next_graph.fetch_add(1) : 0;
+    if (pipeline_trace_enabled) {
+        fprintf(stderr, "PIPE_EXEC event=HTP_GRAPH_BEGIN mono_us=%lld backend=%p graph=%llu graph_uid=%llu level=host_graph_until_flush\n",
+                (long long) ggml_time_us(), (void *) backend, (unsigned long long) pipeline_graph, (unsigned long long) graph->uid);
+    }
 
     HEX_VERBOSE("ggml-hex: %s graph-compute n_nodes %d\n", sess->c_name(), graph->n_nodes);
 
@@ -4447,6 +4457,10 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
     // Wait until all pending ops complete
     sess->flush();
+    if (pipeline_trace_enabled) {
+        fprintf(stderr, "PIPE_EXEC event=HTP_GRAPH_END mono_us=%lld backend=%p graph=%llu level=host_graph_until_flush\n",
+                (long long) ggml_time_us(), (void *) backend, (unsigned long long) pipeline_graph);
+    }
 
     return GGML_STATUS_SUCCESS;
 }

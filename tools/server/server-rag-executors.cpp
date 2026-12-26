@@ -1,4 +1,5 @@
 #include "server-rag-executors.h"
+#include "server-rag-selection.h"
 #include "server-models.h"
 
 #include <algorithm>
@@ -372,8 +373,8 @@ static void rag_physical_intermediate_snapshot(RagRequestRuntime & r,
 }
 
 
-RagServerExecutor::RagServerExecutor(server_models * models, RagTaskType type)
-    : models_(models), type_(type) {}
+RagServerExecutor::RagServerExecutor(server_models * models, RagTaskType type, prompt_formatter formatter)
+    : models_(models), type_(type), formatter_(std::move(formatter)) {}
 
 RagTaskResult RagServerExecutor::execute(const RagTaskContext & ctx) {
     const auto stage_name = [](RagTaskType type) -> const char * {
@@ -468,6 +469,18 @@ RagTaskResult RagServerExecutor::execute(const RagTaskContext & ctx) {
                                 ? req.generation_model
                                 : req.expansion_model;
 
+                const json formatted = models_->request_model_json(
+                        model, "/apply-template",
+                        {
+                            {"messages", json::array({
+                                {{"role", "user"},
+                                 {"content", build_query_expansion_prompt(req.query)}}
+                            })},
+                            {"chat_template_kwargs", {{"enable_thinking", false}}},
+                        });
+                if (!formatted.contains("prompt") || !formatted["prompt"].is_string()) {
+                    throw std::runtime_error("invalid query expansion template response");
+                }
                 const json response =
                         models_->request_model_json(
                                 model,
@@ -475,8 +488,7 @@ RagTaskResult RagServerExecutor::execute(const RagTaskContext & ctx) {
                                 {
                                     {
                                         "prompt",
-                                        build_query_expansion_prompt(
-                                                req.query),
+                                        formatted["prompt"],
                                     },
                                     {
                                         "n_predict",
@@ -513,6 +525,7 @@ RagTaskResult RagServerExecutor::execute(const RagTaskContext & ctx) {
                 }
 
                 std::vector<std::string> queries;
+                bool fixed_queries = false;
 
                 // The audited PowerServe 4K workload ran these fixed
                 // sub-queries after still executing the expansion model.
@@ -526,6 +539,7 @@ RagTaskResult RagServerExecutor::execute(const RagTaskContext & ctx) {
                         "OpenAI 在商业方面的发展中体现了哪些权衡取舍?",
                         "OpenAI 在安全方面的发展中体现了哪些权衡取舍?",
                     };
+                    fixed_queries = true;
                 } else {
                     queries =
                             rag_split_sub_queries(
@@ -534,6 +548,12 @@ RagTaskResult RagServerExecutor::execute(const RagTaskContext & ctx) {
                                     req.max_expanded_queries);
                 }
 
+                if (!fixed_queries &&
+                    response.value("stop_type", std::string()) == "limit") {
+                    std::fprintf(stderr, "RAG_QE_INVALID fallback=original_query reason=truncation count=%zu\n",
+                                 queries.size());
+                    queries.clear();
+                }
                 for (const auto & query : queries) {
                     if (query.empty() || query == req.query) {
                         continue;
@@ -555,11 +575,18 @@ RagTaskResult RagServerExecutor::execute(const RagTaskContext & ctx) {
                     }
                 }
 
+                if (!fixed_queries && runtime->expanded_queries.size() != req.max_expanded_queries) {
+                    std::fprintf(stderr, "RAG_QE_PARTIAL requested=%zu accepted=%zu\n", req.max_expanded_queries,
+                                 runtime->expanded_queries.size());
+                }
                 runtime->query_expansion_used =
                         !runtime->expanded_queries.empty();
             }
 
             if (runtime->expanded_queries.empty()) {
+                if (req.enable_query_expansion) {
+                    std::fprintf(stderr, "RAG_QE_INVALID fallback=original_query reason=no_valid_expansions\n");
+                }
                 runtime->expanded_queries.push_back(req.query);
             }
             rag_physical_intermediate_snapshot(*runtime, type_, "query_expansion", "EXPANSIONS_READY",
@@ -800,6 +827,11 @@ RagTaskResult RagServerExecutor::execute(const RagTaskContext & ctx) {
                  generation_segments) {
                 candidate.prompt += segment;
             }
+            // Opt-in adapter used only by Agentic GenerationPrefill. Legacy callers
+            // have no formatter and retain exactly the original prompt path.
+            if (formatter_) {
+                candidate.prompt = formatter_(candidate.prompt, prompt_query, runtime->reranked_chunks);
+            }
             rag_profile_candidate(*runtime, ctx.candidate_index);
             rag_intermediate_snapshot(*runtime, "generation_prefill", "PROMPT_READY",
                                       ctx.task_id, ctx.candidate_index);
@@ -835,7 +867,7 @@ RagTaskResult RagServerExecutor::execute(const RagTaskContext & ctx) {
                                     },
                                     {
                                         "n_predict",
-                                        req.max_tokens,
+                                        ctx.candidate_index == 0 ? req.generation_decode_steps : req.generation_subquery_decode_steps,
                                     },
                                     {"n_cmpl", 1},
                                     {"temperature", req.temperature},
@@ -1048,7 +1080,7 @@ RagTaskResult RagServerExecutor::execute(const RagTaskContext & ctx) {
                                         },
                                         {
                                             "n_predict",
-                                            req.max_tokens,
+                                            ctx.candidate_index == 0 ? req.generation_decode_steps : req.generation_subquery_decode_steps,
                                         },
                                         {"n_cmpl", 1},
                                         {"temperature", req.temperature},
@@ -1255,7 +1287,7 @@ RagTaskResult RagServerExecutor::execute(const RagTaskContext & ctx) {
                                     },
                                     {
                                         "n_predict",
-                                        req.max_tokens,
+                                        ctx.candidate_index == 0 ? req.generation_decode_steps : req.generation_subquery_decode_steps,
                                     },
                                     {"temperature", req.temperature},
                                       {"top_k", 40},
@@ -1376,50 +1408,16 @@ RagTaskResult RagServerExecutor::execute(const RagTaskContext & ctx) {
                 candidate.success = false;
             }
         } else if (type_ == RagTaskType::CandidateMerge) {
-            std::size_t selected =
-                    RAG_INVALID_INDEX;
-
-            std::size_t best_generated_tokens = 0;
-            std::size_t best_content_size = 0;
-
-            for (std::size_t index = 0;
-                 index <
-                         runtime->generation_candidates.size();
-                 ++index) {
-                const auto & candidate =
-                        runtime->generation_candidates[index];
-
-                if (!candidate.success ||
-                    candidate.content.empty()) {
-                    continue;
-                }
-
-                const bool better =
-                        selected == RAG_INVALID_INDEX ||
-                        candidate.generated_tokens >
-                                best_generated_tokens ||
-                        (
-                            candidate.generated_tokens ==
-                                    best_generated_tokens &&
-                            candidate.content.size() >
-                                    best_content_size
-                        );
-
-                if (!better) {
-                    continue;
-                }
-
-                selected = index;
-                best_generated_tokens =
-                        candidate.generated_tokens;
-                best_content_size =
-                        candidate.content.size();
-            }
+            const auto selection = rag_select_generation_candidate(
+                    runtime->generation_candidates);
+            const std::size_t selected = selection.index;
 
             if (selected == RAG_INVALID_INDEX) {
                 throw std::runtime_error(
                         "all generation candidates failed");
             }
+            SRV_INF("RAG_SELECTION policy=powerserve-v1 candidate=%zu reason=%s\n",
+                    selected, selection.reason);
 
             const auto & candidate =
                     runtime->generation_candidates.at(

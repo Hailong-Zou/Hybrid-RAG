@@ -14,6 +14,7 @@ struct server_queue {
 private:
     int id = 0;
     bool running  = false;
+    bool quiescing = false;
     bool sleeping = false;
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
@@ -58,6 +59,7 @@ public:
 
     // end the start_loop routine
     void terminate();
+    void quiesce();
 
     /**
      * Main loop consists of these steps:
@@ -119,6 +121,7 @@ private:
 struct server_response {
 private:
     bool running = true;
+    std::string shutdown_message;
 
     // for keeping track of all tasks waiting for the result
     std::unordered_set<int> waiting_task_ids;
@@ -160,6 +163,7 @@ public:
 
     // terminate the waiting loop
     void terminate();
+    void quiesce(const std::string & message);
 };
 
 // RAII wrapper to make working with server_queue and server_response easier

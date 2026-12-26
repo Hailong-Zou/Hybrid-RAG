@@ -24,6 +24,9 @@ enum class RagTaskType {
     GenerationDecode,
     CandidateMerge,
     Finalize,
+    Planner,
+    EvidenceAggregation,
+    EvidenceSufficiency,
 };
 
 // Compute backend selection

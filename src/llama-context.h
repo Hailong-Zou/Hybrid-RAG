@@ -40,6 +40,7 @@ struct llama_memory_buffer {
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
 struct llama_layer_chunk_offload;
+struct llama_layer_ring_offload;
 
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
@@ -251,7 +252,7 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, int32_t tokens);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -277,6 +278,8 @@ private:
     // the graph is computed in layer-chunk groups and each finished chunk's weights
     // are madvise(PAGEOUT)'d as soon as its nodes complete (see llama-context.cpp)
     void setup_layer_chunk_offload();
+    void setup_layer_ring_stream();
+    static bool eval_cb_layer_ring(ggml_tensor *, bool, void *);
 
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
@@ -394,6 +397,9 @@ private:
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
+    bool stream_ring = false;
+    int32_t stream_consumer = -1; // ring consumer id, or -1 when this context has none
+    std::unique_ptr<llama_layer_ring_offload> ring_offload;
     bool has_evaluated_once = false;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE

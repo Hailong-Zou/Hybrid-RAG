@@ -13,6 +13,7 @@
 #include <deque>
 #include <memory>
 #include <vector>
+#include <atomic>
 
 class llama_conflayer;
 
@@ -61,6 +62,8 @@ public:
     void reset();
 
     bool active() const noexcept;
+    void set_graph_cancel(std::shared_ptr<std::atomic<bool>> token) { graph_cancel_ = std::move(token); }
+    void notify_graph_cancel() noexcept;
 
     llama_token pending_token() const noexcept;
     llama_pos next_position() const noexcept;
@@ -72,6 +75,7 @@ public:
 private:
     llama_model * model_ = nullptr; // non-owning
     bool reclaim_zero_kv_ = false;
+    std::shared_ptr<std::atomic<bool>> graph_cancel_;
 
     llama_context_ptr ctx_;
     common_sampler_ptr sampler_;

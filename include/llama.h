@@ -292,6 +292,16 @@ extern "C" {
         ggml_backend_buffer_type_t buft;
     };
 
+    enum llama_stream_engine { LLAMA_STREAM_ENGINE_MADVISE=0, LLAMA_STREAM_ENGINE_RING=1 };
+    enum llama_stream_io { LLAMA_STREAM_IO_PREAD=0, LLAMA_STREAM_IO_PAGE_CACHE=1, LLAMA_STREAM_IO_DIRECT=2 };
+    struct llama_stream_stats {
+        uint64_t bytes_read, fetches, waits, read_failures, allocated_bytes;
+        double io_ms, wait_ms;
+        int32_t n_resident_layers, n_streamed_layers, n_slots;
+    };
+    LLAMA_API enum llama_stream_engine llama_stream_engine_default(void);
+    LLAMA_API void llama_get_stream_stats(const struct llama_context * ctx, struct llama_stream_stats * out);
+
     struct llama_model_params {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
@@ -328,6 +338,10 @@ extern "C" {
         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
+        bool stream_weights;
+        int32_t stream_slots;
+        enum llama_stream_io stream_io;
+        int32_t stream_chunk;  // consecutive layers sharing one ring slot (1 = one layer per slot)
         bool no_mmap_prefetch;// skip eager mmap prefetch (MAP_POPULATE+WILLNEED) at load
 
         // [EXPERIMENTAL] logical transformer-layer chunks for model-weight residency

@@ -1,3 +1,5 @@
+#include "generation-d1-scope.h"
+#include "generation-prepack-child-env.h"
 #include "server-common.h"
 #include "http.h"
 #include "server-models.h"
@@ -5,6 +7,7 @@
 #include "server-stream.h"
 #include "server-rag.h"
 #include "server-rag-executors.h"
+#include "server-agentic-rag.h"
 #include "rag-scheduler.h"
 
 #include "build-info.h"
@@ -876,6 +879,24 @@ void server_models::load(const std::string & name, const load_options & opts) {
         std::vector<std::string> child_args = inst.meta.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
         child_env.push_back("LLAMA_SERVER_ROUTER_PORT=" + std::to_string(base_params.port));
+        std::string prepack_chunks, prepack_device, prepack_decode;
+        inst.meta.preset.get_option("LLAMA_ARG_LAYER_CHUNKS", prepack_chunks);
+        inst.meta.preset.get_option("LLAMA_ARG_DEVICE", prepack_device);
+        inst.meta.preset.get_option("LLAMA_ARG_GENERATION_DECODE_CPU", prepack_decode);
+        d1_route(child_env, inst.meta.name, prepack_chunks, prepack_device, prepack_decode,
+                d1_flag(std::getenv("LLAMA_D1_CONF")), d1_flag(std::getenv("LLAMA_D1_TREE")),
+                d1_flag(std::getenv("LLAMA_D1_RING")));
+
+        if (agentic_prepack_child_env(child_env, inst.meta.name, prepack_chunks,
+                prepack_device, prepack_decode,
+                std::getenv("LLAMA_AGENTIC_GEN_PREPACK_LOAD_DIR"),
+                std::getenv("LLAMA_AGENTIC_GEN_PREPACK_DUMP_DIR"))) {
+            SRV_INF("GENERATION_PREPACK_CHILD_SCOPE model=%s chunks=%s device=%s load=%d dump=%d\n",
+                inst.meta.name.c_str(), prepack_chunks.c_str(), prepack_device.c_str(),
+                std::getenv("LLAMA_AGENTIC_GEN_PREPACK_LOAD_DIR") != nullptr,
+                std::getenv("LLAMA_AGENTIC_GEN_PREPACK_DUMP_DIR") != nullptr);
+        }
+
 
         if (opts.mode == SERVER_CHILD_MODE_DOWNLOAD) {
             inst.meta.status = SERVER_MODEL_STATUS_DOWNLOADING;
@@ -2043,6 +2064,22 @@ void server_models_routes::init_routes() {
         };
 
         const json body = json::parse(req.body);
+        if (body.value("workflow", std::string()) == "planner_agentic") {
+            try {
+                res_ok(res, run_agentic_server(models, body, req.should_stop));
+            } catch (const std::invalid_argument & error) {
+                res_err(res, format_error_response(error.what(), ERROR_TYPE_INVALID_REQUEST));
+            } catch (const json::exception & error) {
+                res_err(res, format_error_response(error.what(), ERROR_TYPE_INVALID_REQUEST));
+            } catch (const std::exception & error) {
+                res_err(res, format_error_response(error.what(), ERROR_TYPE_SERVER));
+            }
+            return res;
+        }
+        if (body.contains("workflow") && body["workflow"] != "legacy") {
+            res_err(res, format_error_response("Unknown RAG workflow", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
 
         const auto parse_schedule_policy =
                 [](const std::string & mode)
@@ -2246,6 +2283,15 @@ void server_models_routes::init_routes() {
                             body,
                             "max_tokens",
                             std::size_t(64));
+
+            runtime->request.generation_decode_steps =
+                    json_value(body, "generation_decode_steps", runtime->request.max_tokens);
+            runtime->request.generation_subquery_decode_steps =
+                    json_value(body, "generation_subquery_decode_steps", runtime->request.max_tokens);
+            if (runtime->request.generation_decode_steps == 0 ||
+                    runtime->request.generation_subquery_decode_steps == 0) {
+                throw std::invalid_argument("Generation token budgets must be positive");
+            }
 
             runtime->request.generation_candidate_repeats =
                     json_value(
